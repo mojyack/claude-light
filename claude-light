@@ -2,9 +2,11 @@
 """claude-light - ultra-light standalone coding CLI.
 
 Implements its own agent loop directly against the Anthropic Messages API
-using only the Python standard library: one bash tool, a short system
-prompt (prompt.txt next to this script), no permission prompts, and a
-token/time meter after every turn.
+using only the Python standard library: a bash tool (foreground or
+background, with background output delivered back as events) and an
+image viewer, a short system prompt (prompt.txt next to this script), no
+permission prompts, prompt caching with idle keep-alive, and a single
+poll() loop for the prompt, job events and keep-alive (no threads).
 
 Auth: reuses the Claude plan OAuth credentials that a Claude Code login
 left in $CLAUDE_CONFIG_DIR/.credentials.json (default ~/.claude): access
@@ -16,8 +18,10 @@ See README.md.
 import argparse
 import atexit
 import base64
+import ctypes
 import json
 import os
+import select
 import signal
 import subprocess
 import sys
@@ -43,7 +47,7 @@ def _color_ok(stream):
 COLOR = _color_ok(sys.stdout)
 ERR_COLOR = _color_ok(sys.stderr)
 # SGR codes per kind of text. Claude's own text stays uncolored.
-USER, TOOL, META, ASK, ERROR = "1", "36", "2", "33", "31"
+USER, TOOL, META, ASK, ERROR, EVENT = "1", "36", "2", "33", "31", "35"
 PROMPT = "1;32"
 
 
@@ -68,6 +72,107 @@ def ask(prompt, prompt_kind):
     finally:
         sys.stdout.write("\033[0m")
         sys.stdout.flush()
+
+
+PENDING = object()  # LineReader.feed(): no complete line yet
+
+
+class LineReader:
+    """Prompt input that can be multiplexed with poll().
+
+    input() blocks, so the idle prompt uses GNU readline's callback API
+    (through ctypes, on the library the readline module is linked to):
+    poll() waits on stdin together with timeouts, and each readable byte
+    is handed to rl_callback_read_char(). The prompt can be taken down
+    and put back with the partially typed text intact, so events can be
+    printed (and turns run) while the user is typing. Falls back to plain
+    line reads when stdin is not a terminal or readline is unavailable.
+    """
+
+    def __init__(self):
+        self.rl = None
+        self.prompt = None
+        self.active = False
+        self.lines = []
+        if not sys.stdin.isatty() or "readline" not in sys.modules:
+            return
+        try:
+            rl = ctypes.CDLL(readline.__file__)
+            libc = ctypes.CDLL(None)
+            libc.free.argtypes = [ctypes.c_void_p]
+            handler_t = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
+            rl.rl_callback_handler_install.argtypes = [ctypes.c_char_p, handler_t]
+            # Let Ctrl-C reach Python (KeyboardInterrupt out of poll())
+            # instead of readline's own handler.
+            ctypes.c_int.in_dll(rl, "rl_catch_signals").value = 0
+        except (OSError, AttributeError, ValueError):
+            return
+
+        def on_line(ptr):
+            if ptr is None:
+                self.lines.append(None)  # EOF (Ctrl-D on an empty line)
+            else:
+                self.lines.append(ctypes.string_at(ptr).decode("utf-8", "replace"))
+                libc.free(ptr)
+            rl.rl_callback_handler_remove()
+            self.active = False
+
+        self._on_line = handler_t(on_line)  # keep a reference
+        self.rl = rl
+        atexit.register(self.hide)
+
+    def show(self, prompt, kind, text=""):
+        """Display the prompt (with `text` already typed)."""
+        self.prompt = (prompt, kind)
+        if self.rl is None:
+            sys.stdout.write(c(kind, prompt))
+            sys.stdout.flush()
+        else:
+            p = (f"\001\033[{kind}m\002{prompt}\001\033[0;{USER}m\002"
+                 if COLOR else prompt)
+            self.rl.rl_callback_handler_install(p.encode(), self._on_line)
+            if text:
+                readline.insert_text(text)
+                readline.redisplay()
+        self.active = True
+
+    def hide(self):
+        """Take the prompt off the screen; returns the partially typed text."""
+        if not self.active:
+            return ""
+        self.active = False
+        if self.rl is None:
+            sys.stdout.write("\n")
+            sys.stdout.flush()
+            return ""
+        text = readline.get_line_buffer()
+        self.rl.rl_callback_handler_remove()
+        sys.stdout.write("\r\033[0m\033[K")
+        sys.stdout.flush()
+        return text
+
+    def reshow(self, text=""):
+        self.show(*self.prompt, text)
+
+    def feed(self):
+        """stdin is readable: returns a complete line, None on EOF, or
+        PENDING if the line is not finished yet."""
+        if self.rl is None:
+            line = sys.stdin.readline()
+            self.active = False
+            return line.rstrip("\n") if line else None
+        self.rl.rl_callback_read_char()
+        if not self.lines:
+            return PENDING
+        line = self.lines.pop(0)
+        if COLOR:
+            sys.stdout.write("\033[0m")
+        if line is None:
+            sys.stdout.write("\n")
+        elif line.strip():
+            readline.add_history(line)
+        sys.stdout.flush()
+        return line
 
 
 HERE = Path(__file__).resolve().parent
@@ -99,6 +204,20 @@ BASH_TOOL = {
             "timeout": {
                 "type": "integer",
                 "description": "Timeout in seconds (default 120, max 600).",
+            },
+            "background": {
+                "type": "boolean",
+                "description": (
+                    "Start the command in the background and return at once "
+                    "(no timeout). While the user is idle, its new output and "
+                    "its exit are delivered to you as [event] messages, so use "
+                    "this to watch for things over long periods: tail -F, "
+                    "journalctl -f, inotifywait -m, gpiomon, tcpdump -l, "
+                    "nc -lk, polling loops. Every new output wakes you up, so "
+                    "make the command print only lines worth reacting to "
+                    "(grep --line-buffered, awk) and keep it line-buffered "
+                    "(stdbuf -oL); block-buffered output arrives late."
+                ),
             },
         },
         "required": ["command"],
@@ -176,20 +295,79 @@ def with_cache_markers(system, messages, ttl):
     return system, messages
 
 
-def call_api(token, model, system, messages, cache_ttl=None):
-    system, messages = with_cache_markers(system, messages, cache_ttl)
-    body = json.dumps({
-        "model": model,
-        "max_tokens": 16384,
-        "system": system,
-        "tools": [BASH_TOOL, VIEW_IMAGE_TOOL],
-        "messages": messages,
-    }).encode()
+TTL_SECONDS = {"1h": 3600, "5m": 300}
+
+
+class CacheState:
+    """What the prompt cache holds, for keep-alive and the status line."""
+
+    def __init__(self, ttl, keepalive=True):
+        self.ttl = ttl              # "1h", "5m" or None (caching off)
+        self.keepalive = keepalive
+        self.body = None            # last successful request, for replay
+        self.started = None         # its start (monotonic): TTL counts from here
+        self.cached = False         # whether it read or wrote the cache
+        self.context = None         # conversation size in tokens
+        self.retry_at = 0           # after a failed keep-alive
+
+    def record(self, body, started, usage, ping=False):
+        self.body = body
+        self.started = started
+        read = usage.get("cache_read_input_tokens") or 0
+        write = usage.get("cache_creation_input_tokens") or 0
+        self.cached = self.ttl is not None and read + write > 0
+        if not ping:
+            self.context = ((usage.get("input_tokens") or 0) + read + write
+                            + (usage.get("output_tokens") or 0))
+
+    def expires_in(self):
+        """Seconds until the cached prefix expires, or None if not cached."""
+        if not self.cached:
+            return None
+        left = self.started + TTL_SECONDS[self.ttl] - time.monotonic()
+        return left if left > 0 else None
+
+    def keepalive_in(self):
+        """Seconds until the next keep-alive is due, or None if none is.
+
+        Only a still-warm cache is kept alive: re-creating an expired one
+        would just be a full-price write with nobody asking for it.
+        """
+        left = self.expires_in()
+        if not self.keepalive or left is None:
+            return None
+        margin = min(300, TTL_SECONDS[self.ttl] / 5)
+        return max(0, left - margin, self.retry_at - time.monotonic())
+
+    def status(self):
+        if self.ttl is None:
+            cache = "cache off"
+        elif self.body is None:
+            cache = "cache empty"
+        elif not self.cached:
+            cache = "not cached (prompt too short)"
+        elif self.expires_in() is None:
+            cache = "cache expired"
+        else:
+            until = time.strftime("%H:%M", time.localtime(time.time() + self.expires_in()))
+            cache = f"cache warm until {until}"
+        parts = [cache]
+        if self.ttl is not None:
+            parts.append("keep-alive " + ("on" if self.keepalive else "off"))
+        parts.append("context " + (f"{self.context:,} tok" if self.context is not None else "-"))
+        if JOBS:
+            parts.append(f"jobs {len(JOBS)}")
+        return "[" + " | ".join(parts) + "]"
+
+
+def post(body):
+    """POST a Messages API request; refreshes the OAuth token as needed,
+    so long-running sessions outlive a single access token."""
     req = urllib.request.Request(
-        API_URL, data=body,
+        API_URL, data=json.dumps(body).encode(),
         headers={
             "Content-Type": "application/json",
-            "Authorization": f"Bearer {token}",
+            "Authorization": f"Bearer {load_token()}",
             "anthropic-version": "2023-06-01",
             "anthropic-beta": "oauth-2025-04-20,claude-code-20250219",
             "user-agent": "claude-cli/2.1.337 (external, cli)",
@@ -201,6 +379,43 @@ def call_api(token, model, system, messages, cache_ttl=None):
             return json.loads(resp.read())
     except urllib.error.HTTPError as e:
         raise ApiError(e.code, e.read().decode("utf-8", "replace")[:500])
+
+
+def call_api(model, system, messages, cache):
+    system, messages = with_cache_markers(system, messages, cache.ttl)
+    body = {
+        "model": model,
+        "max_tokens": 16384,
+        "system": system,
+        "tools": [BASH_TOOL, VIEW_IMAGE_TOOL],
+        "messages": messages,
+    }
+    started = time.monotonic()
+    resp = post(body)
+    cache.record(body, started, resp.get("usage") or {})
+    return resp
+
+
+def keep_cache_alive(cache):
+    """Replay the last request with max_tokens 0: the API reads the cached
+    prefix (refreshing its TTL) and returns without generating anything,
+    so only a cache read is billed and the conversation is unchanged."""
+    started = time.monotonic()
+    try:
+        resp = post(dict(cache.body, max_tokens=0))
+    except (ApiError, OSError, KeyboardInterrupt) as e:
+        cache.retry_at = time.monotonic() + 60
+        print(c(ERROR, f"[cache keep-alive failed: {e}]"), flush=True)
+        return
+    u = resp.get("usage") or {}
+    cache.record(cache.body, started, u, ping=True)
+    read = u.get("cache_read_input_tokens") or 0
+    write = u.get("cache_creation_input_tokens") or 0
+    if write and not read:
+        print(c(ERROR, f"[cache keep-alive: the cache had already expired;"
+                f" re-written {write:,} tokens]"), flush=True)
+    else:
+        print(c(META, f"[cache keep-alive: read {read:,} tokens]"), flush=True)
 
 
 class ApiError(Exception):
@@ -250,18 +465,136 @@ def ensure_session_dir():
 
 
 class Job:
-    """A command the user chose to leave running in the background."""
+    """A command running in the background, started by the model
+    (bash with background=true) or by the user (Ctrl-C, then b).
 
-    def __init__(self, proc, log, command):
+    Its output goes straight to a log file (never a pipe, which would
+    stall the command while claude-light is busy waiting for the API).
+    New output and the exit are reported to the model as events.
+    """
+
+    def __init__(self, id, proc, log, command, reported=0):
+        self.id = id
         self.proc = proc
         self.log = log
         self.command = command
+        self.reported = reported    # log bytes already shown to the model
+        self.size = reported        # log size at the last check
+        self.changed_at = None      # when new output was last seen
+        self.pending_since = None   # first unreported change
 
 
 JOBS = []  # running background jobs
+_job_ids = iter(range(1, 1 << 30))
+EVENT_QUIET = 2.0          # wait for output to pause this long before waking
+EVENT_MAX_DELAY = 10.0     # ...but no longer than this after the first change
+EVENT_MIN_INTERVAL = 30.0  # at most one wake-up per this many seconds
+EVENT_MAX_BYTES = 4000     # new output shown per job per event (the tail)
+_last_wake = -EVENT_MIN_INTERVAL
 
 
-def run_bash(command, timeout):
+def start_command(command):
+    """Start a command detached from the terminal; returns (proc, log)."""
+    ensure_session_dir()
+    (SESSION_DIR / "jobs").mkdir(exist_ok=True)
+    log = SESSION_DIR / "jobs" / f"{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}-{time.monotonic_ns()}.log"
+    with open(log, "wb") as f:
+        p = subprocess.Popen(
+            ["bash", "-c", command], stdin=subprocess.DEVNULL,
+            stdout=f, stderr=subprocess.STDOUT, cwd=os.getcwd(),
+            start_new_session=True,
+        )
+    return p, log
+
+
+def start_background(command):
+    p, log = start_command(command)
+    job = Job(next(_job_ids), p, log, command)
+    JOBS.append(job)
+    return (f"(started background job {job.id}: pid {p.pid}, also its process"
+            f" group id. Output goes to {log.resolve()}. While the user is idle,"
+            f" new output and the exit are delivered to you as [event] messages."
+            f" Stop it with `kill -- -{p.pid}`.)"), False, None
+
+
+def job_new_output(j):
+    """Unreported output of a job (its tail if long); marks it reported."""
+    try:
+        size = j.log.stat().st_size
+    except OSError:
+        return None
+    if size <= j.reported:
+        return None
+    with open(j.log, "rb") as f:
+        start = max(j.reported, size - EVENT_MAX_BYTES)
+        f.seek(start)
+        data = f.read(size - start)
+    skipped = start - j.reported
+    j.reported = j.size = size
+    j.pending_since = None
+    text = data.decode("utf-8", "replace")
+    if skipped:
+        text = f"(... {skipped:,} earlier bytes, see the log ...)\n" + text
+    return text
+
+
+def job_event_text(j, exited):
+    out = job_new_output(j)
+    head = f"[event] job {j.id} (`{j.command}`)"
+    parts = []
+    if out:
+        parts.append(f"{head} new output:\n{out.rstrip(chr(10))}")
+    if exited:
+        parts.append(f"{head} exited with status {j.proc.returncode}."
+                     f" Full log: {j.log.resolve()}")
+    return "\n".join(parts) or None
+
+
+def exited_jobs_notice():
+    """Events for jobs that have exited (checked before every API call)."""
+    texts = []
+    for j in JOBS[:]:
+        if j.proc.poll() is not None:
+            JOBS.remove(j)
+            texts.append(job_event_text(j, exited=True))
+    return "\n".join(t for t in texts if t) or None
+
+
+def poll_jobs():
+    """Check background jobs while idle; returns the event text to wake
+    the model with, or None. New output is batched (EVENT_QUIET /
+    EVENT_MAX_DELAY) and wake-ups are rate-limited (EVENT_MIN_INTERVAL)."""
+    global _last_wake
+    now = time.monotonic()
+    ready = False
+    for j in JOBS:
+        try:
+            size = j.log.stat().st_size
+        except OSError:
+            continue
+        if size != j.size:
+            j.size, j.changed_at = size, now
+            if j.pending_since is None:
+                j.pending_since = now
+        if j.proc.poll() is not None:
+            ready = True
+        elif j.pending_since is not None and (
+                now - j.changed_at >= EVENT_QUIET
+                or now - j.pending_since >= EVENT_MAX_DELAY):
+            ready = True
+    if not ready or now - _last_wake < EVENT_MIN_INTERVAL:
+        return None
+    _last_wake = now
+    texts = []
+    for j in JOBS[:]:
+        exited = j.proc.poll() is not None
+        if exited:
+            JOBS.remove(j)
+        texts.append(job_event_text(j, exited))
+    return "\n".join(t for t in texts if t) or None
+
+
+def run_bash(command, timeout, background=False):
     """Run a command; returns (output, is_error, user_note).
 
     user_note is None normally, or the message the user typed after
@@ -273,17 +606,11 @@ def run_bash(command, timeout):
     editor), and the terminal's Ctrl-C reaches only claude-light, which
     then decides what happens to the command's process group.
     """
+    if background:
+        return start_background(command)
     timeout = max(1, min(int(timeout or 120), 600))
     start = time.monotonic()
-    ensure_session_dir()
-    (SESSION_DIR / "jobs").mkdir(exist_ok=True)
-    log = SESSION_DIR / "jobs" / f"{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}-{len(JOBS)}.log"
-    with open(log, "wb") as f:
-        p = subprocess.Popen(
-            ["bash", "-c", command], stdin=subprocess.DEVNULL,
-            stdout=f, stderr=subprocess.STDOUT, cwd=os.getcwd(),
-            start_new_session=True,
-        )
+    p, log = start_command(command)
     note = user_note = None
     end_turn = False
     while True:
@@ -304,19 +631,28 @@ def run_bash(command, timeout):
                 print(c(META, "[still waiting]"), flush=True)
                 continue
             if action == "bg":
-                JOBS.append(Job(p, log, command))
-                note = (f"(still running in the background after {elapsed:.0f}s:"
-                        f" pid {p.pid}, also its process group id."
-                        f" Output keeps being appended to {log.resolve()}."
-                        f" Stop it with `kill -- -{p.pid}`."
-                        f" You will be told when it exits.)")
+                # Output so far goes into this tool result; events report
+                # only what comes after.
+                job = Job(next(_job_ids), p, log, command)
+                JOBS.append(job)
+                note = (f"(still running in the background as job {job.id}"
+                        f" after {elapsed:.0f}s: pid {p.pid}, also its process"
+                        f" group id. Output keeps being appended to"
+                        f" {log.resolve()}. Stop it with `kill -- -{p.pid}`."
+                        f" New output and its exit are delivered to you as"
+                        f" [event] messages.)")
             else:
                 kill_group(p)
                 note = f"(killed by the user after {elapsed:.0f}s)"
                 end_turn = user_note is None
             break
-    out = log.read_bytes().decode("utf-8", "replace")[-8000:]
-    if not any(j.proc is p for j in JOBS):
+    data = log.read_bytes()
+    out = data.decode("utf-8", "replace")[-8000:]
+    for j in JOBS:
+        if j.proc is p:  # backgrounded: events start after what we read
+            j.reported = j.size = len(data)
+            break
+    else:
         log.unlink(missing_ok=True)
     if note:
         out = (out.rstrip("\n") + "\n" if out else "") + note
@@ -352,19 +688,8 @@ def kill_group(p):
 def kill_jobs():
     for j in JOBS:
         if j.proc.poll() is None:
-            print(c(META, f"[killing background job pid {j.proc.pid}: {j.command}]"), flush=True)
+            print(c(META, f"[killing background job {j.id} (pid {j.proc.pid}): {j.command}]"), flush=True)
             kill_group(j.proc)
-
-
-def finished_jobs_notice():
-    """Report background jobs that have exited since the last check."""
-    lines = []
-    for j in JOBS[:]:
-        if j.proc.poll() is not None:
-            JOBS.remove(j)
-            lines.append(f"[background job pid {j.proc.pid} exited with status"
-                         f" {j.proc.returncode}; full output in {j.log.resolve()}]")
-    return "\n".join(lines) or None
 
 
 CHECK_ON_IT = ("The command looks stuck. It is still running; check on its state"
@@ -496,7 +821,7 @@ def add_user_text(messages, text):
         messages.append({"role": "user", "content": text})
 
 
-def run_turn(token, system, session, cache_ttl):
+def run_turn(system, session, cache):
     messages = session.messages
     start = time.monotonic()
     tot_in = tot_read = tot_write = tot_out = 0
@@ -504,11 +829,11 @@ def run_turn(token, system, session, cache_ttl):
     new_images = []
     try:
         while True:
-            notice = finished_jobs_notice()
+            notice = exited_jobs_notice()
             if notice:
                 add_user_text(messages, notice)
             try:
-                resp = call_api(token, session.model, system, messages, cache_ttl)
+                resp = call_api(session.model, system, messages, cache)
             except ApiError as e:
                 if e.code != 400 or not new_images:
                     raise SystemExit(c(ERROR, str(e), ERR_COLOR))
@@ -553,9 +878,11 @@ def run_turn(token, system, session, cache_ttl):
                         out, is_err = "(not run: the user interrupted an earlier command)", True
                     elif block["name"] == "bash":
                         cmd = block["input"].get("command", "")
-                        print(c(TOOL, f"[bash] {cmd}"), flush=True)
+                        bg = bool(block["input"].get("background"))
+                        print(c(TOOL, f"[bash{' &' if bg else ''}] {cmd}"), flush=True)
                         try:
-                            out, is_err, user_note = run_bash(cmd, block["input"].get("timeout"))
+                            out, is_err, user_note = run_bash(
+                                cmd, block["input"].get("timeout"), bg)
                         except BashInterrupted as e:
                             (out, is_err, _), end_turn = e.result, True
                     elif block["name"] == "view_image":
@@ -589,6 +916,76 @@ def run_turn(token, system, session, cache_ttl):
           f" | session {session.id} --"), flush=True)
 
 
+SLASH_HELP = """\
+/keepalive [on|off]  keep the prompt cache warm while idle (default on)
+/status              show cache, keep-alive, context and job status
+/help                this help
+Anything else is sent to Claude."""
+
+
+def slash_command(line, cache):
+    """Handle a claude-light command; returns False if `line` is not one
+    (then it goes to Claude, so paths like /etc/hosts still work)."""
+    words = line.split()
+    if not words:
+        return False
+    cmd, args = words[0], words[1:]
+    if cmd == "/keepalive" and len(args) <= 1:
+        if not args:
+            cache.keepalive = not cache.keepalive
+        elif args[0] in ("on", "off"):
+            cache.keepalive = args[0] == "on"
+        else:
+            print(c(ERROR, "usage: /keepalive [on|off]"), flush=True)
+            return True
+        if cache.ttl is None:
+            print(c(META, "[prompt caching is off (--cache-ttl off);"
+                    " keep-alive has no effect]"), flush=True)
+        return True
+    if cmd == "/status" and not args:
+        return True  # the status line is printed before every prompt
+    if cmd == "/help" and not args:
+        print(c(META, SLASH_HELP), flush=True)
+        return True
+    return False
+
+
+def wait_idle(lr, cache):
+    """Show the prompt and wait for, whichever comes first: a line of
+    input, a background job event, or (meanwhile) keep-alive times.
+
+    Returns ("line", text), ("eof", None) or ("event", text, typed) where
+    typed is the partially typed input to put back afterwards.
+    """
+    poller = select.poll()
+    poller.register(sys.stdin.fileno(), select.POLLIN)
+    while True:
+        timeouts = [t for t in (0.5 if JOBS else None, cache.keepalive_in())
+                    if t is not None]
+        timeout_ms = int(min(timeouts) * 1000) if timeouts else None
+        try:
+            ready = poller.poll(timeout_ms)
+        except KeyboardInterrupt:
+            lr.hide()  # Ctrl-C at the prompt discards the line
+            lr.reshow()
+            continue
+        if ready:
+            line = lr.feed()
+            if line is None:
+                return "eof", None
+            if line is not PENDING:
+                return "line", line
+            continue
+        event = poll_jobs()
+        if event:
+            return "event", event, lr.hide()
+        if cache.keepalive_in() == 0:
+            typed = lr.hide()
+            keep_cache_alive(cache)
+            print(c(META, cache.status()), flush=True)
+            lr.reshow(typed)
+
+
 def main():
     ap = argparse.ArgumentParser(prog="claude-light", description="Ultra-light standalone Claude coding CLI (no Claude Code dependency)")
     ap.add_argument("prompt", nargs="?", help="one-shot task; omit for interactive mode")
@@ -609,36 +1006,41 @@ def main():
     else:
         session = Session.new(None)
     session.model = args.model or session.model or "claude-opus-5-5"
-    cache_ttl = None if args.cache_ttl == "off" else args.cache_ttl
+    cache = CacheState(None if args.cache_ttl == "off" else args.cache_ttl)
 
-    token = load_token()
+    load_token()  # fail early if not logged in
     system = [
         {"type": "text", "text": IDENTITY},
         {"type": "text", "text": PROMPT_FILE.read_text(encoding="utf-8")},
     ]
     messages = session.messages
+
+    def turn():
+        try:
+            run_turn(system, session, cache)
+        except KeyboardInterrupt:
+            print(c(META, "[interrupted]"), flush=True)
+
     if args.prompt:
         add_user_text(messages, args.prompt)
-        try:
-            run_turn(token, system, session, cache_ttl)
-        except KeyboardInterrupt:
-            print(c(META, "[interrupted]"), flush=True)
+        turn()
         return
+    lr = LineReader()
+    typed = ""
     while True:
-        try:
-            line = ask("> ", PROMPT)
-        except EOFError:
-            print()
+        print(c(META, cache.status()), flush=True)
+        lr.show("> ", PROMPT, typed)
+        typed = ""
+        kind, text, *rest = wait_idle(lr, cache)
+        if kind == "eof":
             return
-        except KeyboardInterrupt:
+        if kind == "event":
+            typed = rest[0]
+            print(c(EVENT, text), flush=True)
+        elif not text.strip() or slash_command(text.strip(), cache):
             continue
-        if not line.strip():
-            continue
-        add_user_text(messages, line)
-        try:
-            run_turn(token, system, session, cache_ttl)
-        except KeyboardInterrupt:
-            print(c(META, "[interrupted]"), flush=True)
+        add_user_text(messages, text)
+        turn()
 
 
 if __name__ == "__main__":

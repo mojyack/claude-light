@@ -1,7 +1,7 @@
 # claude-light — ultra-light standalone coding CLI
 
 A minimal Claude coding agent with **no Claude Code dependency**: a
-stdlib-only Python agent loop (`claude-light`, ~500 lines) talking
+stdlib-only Python agent loop (`claude-light`, ~1,000 lines) talking
 directly to the Anthropic Messages API.
 
 - **Two tools**: `bash` — there is no Read/Write/Edit; everything goes
@@ -35,6 +35,36 @@ directly to the Anthropic Messages API.
   uncolored, tool calls (`[bash]` / `[image]`) cyan, status lines dim,
   interrupt prompts yellow, errors red. Disabled when output is not a
   terminal, with `NO_COLOR` set, or `TERM=dumb`.
+- **Background jobs and events**: the model can start a command with
+  `background: true` (or you can push a running one there with Ctrl-C,
+  `b`). While you are idle at the prompt, the job's new output and its
+  exit wake the model up as `[event] job N …` messages, so it can react
+  to anything a command can print: `tail -F` on a log, `journalctl -f`,
+  `inotifywait -m`, `gpiomon` for GPIO edges, `tcpdump -l` or `nc -lk`
+  for network traffic, a polling loop. Output is batched (wait for 2 s
+  of quiet, at most 10 s), wake-ups are rate-limited (one per 30 s), and
+  each event carries at most the last 4 KB per job (the rest stays in
+  the log under `.claude-light/jobs/`). The model is told to filter in
+  the command itself (`grep --line-buffered`) so only relevant lines
+  wake it. Job output goes straight to a file, never a pipe, so a job
+  is never stalled while claude-light waits for the API.
+- **Idle keep-alive**: while claude-light runs, the prompt cache is kept
+  warm: shortly before it would expire (5 min before, for the 1 h TTL),
+  the last request is replayed with `max_tokens: 0`, which only reads
+  the cache (refreshing its TTL), generates nothing and leaves the
+  conversation untouched. An already expired cache is not re-created.
+  On by default; toggle with `/keepalive [on|off]`. Together with
+  events this keeps the cache hit even when a watched log stays quiet
+  for hours. The OAuth token is refreshed as needed before each request,
+  so such sessions outlive a single access token.
+- **Status line**: printed above every prompt, e.g.
+  `[cache warm until 14:32 | keep-alive on | context 45,123 tok | jobs 1]`.
+  Commands at the prompt: `/keepalive [on|off]`, `/status`, `/help`;
+  any other line (including ones like `/etc/hosts …`) goes to Claude.
+- **Single-threaded**: the prompt, job events and keep-alive share one
+  `poll()` loop. Line editing uses GNU readline's callback API (via
+  ctypes) so the prompt can be taken down for an event and put back with
+  your half-typed input intact.
 - **No discovery**: no CLAUDE.md, settings, skills or plugins are loaded.
 - **Prompt caching**: every request carries two cache breakpoints — the
   end of the system prompt (covering the tool definitions too) and the
