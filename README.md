@@ -12,8 +12,12 @@ directly to the Anthropic Messages API.
   malformed…), the error is printed verbatim, the image is replaced by
   a note quoting that error, and the request is retried so the model
   can resize/convert the file with bash and view it again.
-- **Short system prompt**: `prompt.txt` (~150 words, descriptive only,
-  no prescribed workflow). Edit freely.
+- **Near-zero system prompt**: the model is left to decide everything
+  itself. The system prompt is only the identity sentence the OAuth gate
+  requires; `prompt.txt` is empty and appended only when non-empty. Tool
+  definitions carry no descriptions beyond the bare mechanics (timeout
+  limits, that background output arrives as `[event]` messages), and
+  tool results state facts without advice.
 - **No permission prompts**: every command the model emits is run.
 - **Interruptible commands**: Ctrl-C while a command runs asks what to
   do with it, then for a message to Claude:
@@ -44,9 +48,7 @@ directly to the Anthropic Messages API.
   for network traffic, a polling loop. Output is batched (wait for 2 s
   of quiet, at most 10 s), wake-ups are rate-limited (one per 30 s), and
   each event carries at most the last 4 KB per job (the rest stays in
-  the log under `.claude-light/jobs/`). The model is told to filter in
-  the command itself (`grep --line-buffered`) so only relevant lines
-  wake it. Job output goes straight to a file, never a pipe, so a job
+  the log under `.claude-light/jobs/`). Job output goes straight to a file, never a pipe, so a job
   is never stalled while claude-light waits for the API.
 - **Idle keep-alive**: while claude-light runs, the prompt cache is kept
   warm: shortly before it would expire (5 min before, for the 1 h TTL),
@@ -79,8 +81,9 @@ directly to the Anthropic Messages API.
   (summed over the turn's API calls; total prompt size is the three
   input numbers added up).
 
-A small task measured ~1,605 input tokens in total on the first call —
-far leaner than running inside Claude Code.
+A small task measured ~1,180 input tokens in total on the first call
+(most of it the API's own tool-use preamble) — far leaner than running
+inside Claude Code.
 
 ## Usage
 
@@ -100,7 +103,7 @@ resolved relative to the real script location).
 
 Files:
 - `claude-light` — the CLI itself
-- `prompt.txt` — the system prompt
+- `prompt.txt` — optional extra system prompt (empty by default)
 
 ## Sessions
 

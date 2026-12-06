@@ -4,7 +4,7 @@
 Implements its own agent loop directly against the Anthropic Messages API
 using only the Python standard library: a bash tool (foreground or
 background, with background output delivered back as events) and an
-image viewer, a short system prompt (prompt.txt next to this script), no
+image viewer, a near-empty system prompt (optional prompt.txt next to this script), no
 permission prompts, prompt caching with idle keep-alive, and a single
 poll() loop for the prompt, job events and keep-alive (no threads).
 
@@ -192,32 +192,14 @@ IDENTITY = "You are Claude Code, Anthropic's official CLI for Claude."
 
 BASH_TOOL = {
     "name": "bash",
-    "description": (
-        "Run a bash command in the current working directory and return "
-        "its combined stdout and stderr. Use this for everything: reading "
-        "and editing files, searching, building, testing, git."
-    ),
     "input_schema": {
         "type": "object",
         "properties": {
-            "command": {"type": "string", "description": "The bash command to run."},
-            "timeout": {
-                "type": "integer",
-                "description": "Timeout in seconds (default 120, max 600).",
-            },
+            "command": {"type": "string"},
+            "timeout": {"type": "integer", "description": "Seconds; default 120, max 600."},
             "background": {
                 "type": "boolean",
-                "description": (
-                    "Start the command in the background and return at once "
-                    "(no timeout). While the user is idle, its new output and "
-                    "its exit are delivered to you as [event] messages, so use "
-                    "this to watch for things over long periods: tail -F, "
-                    "journalctl -f, inotifywait -m, gpiomon, tcpdump -l, "
-                    "nc -lk, polling loops. Every new output wakes you up, so "
-                    "make the command print only lines worth reacting to "
-                    "(grep --line-buffered, awk) and keep it line-buffered "
-                    "(stdbuf -oL); block-buffered output arrives late."
-                ),
+                "description": "Return at once; later output and the exit arrive as [event] messages.",
             },
         },
         "required": ["command"],
@@ -226,17 +208,10 @@ BASH_TOOL = {
 
 VIEW_IMAGE_TOOL = {
     "name": "view_image",
-    "description": (
-        "Show you an image file (PNG, JPEG, GIF or WebP): screenshots, "
-        "diagrams, rendered output. The file is sent as-is; if the API "
-        "rejects it (e.g. too large), you are told why and can resize or "
-        "convert it with bash, then view the result."
-    ),
     "input_schema": {
         "type": "object",
         "properties": {
-            "path": {"type": "string",
-                     "description": "Image path, relative to the current directory or absolute."},
+            "path": {"type": "string"},
         },
         "required": ["path"],
     },
@@ -446,8 +421,7 @@ def view_image(path):
         return f"cannot read {path}: {e}", True
     media_type = sniff_image(data)
     if media_type is None:
-        return (f"{path}: not a PNG, JPEG, GIF or WebP file (the formats the"
-                " API accepts); convert it with bash first."), True
+        return f"{path}: not PNG, JPEG, GIF or WebP", True
     return [
         {"type": "text", "text": f"{path} ({media_type}, {len(data):,} bytes)"},
         {"type": "image", "source": {
@@ -511,10 +485,7 @@ def start_background(command):
     p, log = start_command(command)
     job = Job(next(_job_ids), p, log, command)
     JOBS.append(job)
-    return (f"(started background job {job.id}: pid {p.pid}, also its process"
-            f" group id. Output goes to {log.resolve()}. While the user is idle,"
-            f" new output and the exit are delivered to you as [event] messages."
-            f" Stop it with `kill -- -{p.pid}`.)"), False, None
+    return f"(job {job.id}: pgid {p.pid}, log {log.resolve()})", False, None
 
 
 def job_new_output(j):
@@ -635,12 +606,9 @@ def run_bash(command, timeout, background=False):
                 # only what comes after.
                 job = Job(next(_job_ids), p, log, command)
                 JOBS.append(job)
-                note = (f"(still running in the background as job {job.id}"
-                        f" after {elapsed:.0f}s: pid {p.pid}, also its process"
-                        f" group id. Output keeps being appended to"
-                        f" {log.resolve()}. Stop it with `kill -- -{p.pid}`."
-                        f" New output and its exit are delivered to you as"
-                        f" [event] messages.)")
+                note = (f"(moved to background by the user after"
+                        f" {elapsed:.0f}s: job {job.id}, pgid {p.pid},"
+                        f" log {log.resolve()})")
             else:
                 kill_group(p)
                 note = f"(killed by the user after {elapsed:.0f}s)"
@@ -840,15 +808,11 @@ def run_turn(system, session, cache):
                 # Most likely the new image (size, dimensions, corrupt
                 # data). Say so, drop it and let the model deal with it.
                 print(c(ERROR, f"[{e}]"), flush=True)
-                print(c(ERROR, "[removed the new image(s) from the request;"
-                      " asking Claude to resize/convert]"), flush=True)
+                print(c(ERROR, "[removed the new image(s) from the request]"), flush=True)
                 for r in new_images:
                     label = r["content"][0]["text"]
                     r["content"] = (
-                        f"{label}\nThe API rejected the request carrying this"
-                        f" image, so it was removed. Error: {e}\nIf the image"
-                        " is too large or malformed, resize or convert it with"
-                        " bash and view the result.")
+                        f"{label}\nremoved, the API rejected it: {e}")
                     r["is_error"] = True
                 new_images = []
                 session.save()
@@ -1009,10 +973,10 @@ def main():
     cache = CacheState(None if args.cache_ttl == "off" else args.cache_ttl)
 
     load_token()  # fail early if not logged in
-    system = [
-        {"type": "text", "text": IDENTITY},
-        {"type": "text", "text": PROMPT_FILE.read_text(encoding="utf-8")},
-    ]
+    system = [{"type": "text", "text": IDENTITY}]
+    extra = PROMPT_FILE.read_text(encoding="utf-8").strip() if PROMPT_FILE.exists() else ""
+    if extra:  # the API rejects empty text blocks
+        system.append({"type": "text", "text": extra})
     messages = session.messages
 
     def turn():
