@@ -26,8 +26,8 @@ directly to the Anthropic Messages API.
     continues; an empty message (or a second Ctrl-C) ends the turn.
   - `b` leaves it running in the background, so Claude can check on a
     command that only *looks* stuck. The model gets the output so far,
-    the pid/process group and the log file the output keeps going to
-    (`.claude-light/jobs/`); an empty message asks it to check on the
+    the pid/process group and the log file the output keeps going to;
+    an empty message asks it to check on the
     command. When the job exits, its status is reported with the next
     request. Jobs still running when claude-light exits are killed.
   - `c` cancels the Ctrl-C: claude-light goes back to waiting as if
@@ -48,8 +48,12 @@ directly to the Anthropic Messages API.
   for network traffic, a polling loop. Output is batched (wait for 2 s
   of quiet, at most 10 s), wake-ups are rate-limited (one per 30 s), and
   each event carries at most the last 4 KB per job (the rest stays in
-  the log under `.claude-light/jobs/`). Job output goes straight to a file, never a pipe, so a job
-  is never stalled while claude-light waits for the API.
+  the log while the job runs). Job output goes straight to a file, never
+  a pipe, so a job is never stalled while claude-light waits for the API.
+  Command logs live in a per-process directory under `$TMPDIR` (default
+  `/tmp`, `claude-light-XXXX/`); a log is deleted once its command has
+  finished and its output been delivered, and the directory is removed
+  when claude-light exits.
 - **Idle keep-alive**: while claude-light runs, the prompt cache is kept
   warm: shortly before it would expire (5 min before, for the 1 h TTL),
   the last request is replayed with `max_tokens: 0`, which only reads

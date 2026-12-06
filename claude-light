@@ -22,9 +22,11 @@ import ctypes
 import json
 import os
 import select
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 import urllib.error
@@ -434,7 +436,7 @@ def view_image(path):
 def ensure_session_dir():
     if not SESSION_DIR.exists():
         SESSION_DIR.mkdir()
-        # Keep transcripts and logs out of the project's git repository.
+        # Keep transcripts out of the project's git repository.
         (SESSION_DIR / ".gitignore").write_text("*\n")
 
 
@@ -467,11 +469,21 @@ EVENT_MAX_BYTES = 4000     # new output shown per job per event (the tail)
 _last_wake = -EVENT_MIN_INTERVAL
 
 
+_log_dir = None  # per-process directory for command output, under $TMPDIR or /tmp
+
+
+def new_log():
+    global _log_dir
+    if _log_dir is None:
+        _log_dir = Path(tempfile.mkdtemp(prefix="claude-light-"))
+    return _log_dir / f"{time.strftime('%Y%m%d-%H%M%S')}-{time.monotonic_ns()}.log"
+
+
 def start_command(command):
-    """Start a command detached from the terminal; returns (proc, log)."""
-    ensure_session_dir()
-    (SESSION_DIR / "jobs").mkdir(exist_ok=True)
-    log = SESSION_DIR / "jobs" / f"{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}-{time.monotonic_ns()}.log"
+    """Start a command detached from the terminal; returns (proc, log).
+    The log is deleted once the output has been read (foreground) or the
+    job has exited and its last output been reported (background)."""
+    log = new_log()
     with open(log, "wb") as f:
         p = subprocess.Popen(
             ["bash", "-c", command], stdin=subprocess.DEVNULL,
@@ -488,7 +500,7 @@ def start_background(command):
     return f"(job {job.id}: pgid {p.pid}, log {log.resolve()})", False, None
 
 
-def job_new_output(j):
+def job_new_output(j, exited=False):
     """Unreported output of a job (its tail if long); marks it reported."""
     try:
         size = j.log.stat().st_size
@@ -505,19 +517,21 @@ def job_new_output(j):
     j.pending_since = None
     text = data.decode("utf-8", "replace")
     if skipped:
-        text = f"(... {skipped:,} earlier bytes, see the log ...)\n" + text
+        where = "dropped" if exited else f"in {j.log}"
+        text = f"(... {skipped:,} earlier bytes, {where} ...)\n" + text
     return text
 
 
 def job_event_text(j, exited):
-    out = job_new_output(j)
+    out = job_new_output(j, exited)
+    if exited:
+        j.log.unlink(missing_ok=True)
     head = f"[event] job {j.id} (`{j.command}`)"
     parts = []
     if out:
         parts.append(f"{head} new output:\n{out.rstrip(chr(10))}")
     if exited:
-        parts.append(f"{head} exited with status {j.proc.returncode}."
-                     f" Full log: {j.log.resolve()}")
+        parts.append(f"{head} exited with status {j.proc.returncode}.")
     return "\n".join(parts) or None
 
 
@@ -658,6 +672,8 @@ def kill_jobs():
         if j.proc.poll() is None:
             print(c(META, f"[killing background job {j.id} (pid {j.proc.pid}): {j.command}]"), flush=True)
             kill_group(j.proc)
+    if _log_dir is not None:
+        shutil.rmtree(_log_dir, ignore_errors=True)
 
 
 CHECK_ON_IT = ("The command looks stuck. It is still running; check on its state"
