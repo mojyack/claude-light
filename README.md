@@ -22,6 +22,9 @@ far leaner than running inside Claude Code.
 claude-light                          # interactive REPL (Ctrl-D to exit)
 claude-light "fix the failing test"   # one-shot
 claude-light --model claude-sonnet-5-5 "..."   # pick a model (default: claude-opus-5-5)
+claude-light -c                       # resume the latest session in this directory
+claude-light -c "and now add tests"   # resume + one-shot follow-up
+claude-light -r 20261207-013000       # resume a specific session
 ```
 
 Requirements: `python3` only. To put it on `PATH`, symlink it, e.g.
@@ -31,6 +34,26 @@ resolved relative to the real script location).
 Files:
 - `claude-light` — the CLI itself
 - `prompt.txt` — the system prompt
+
+## Sessions
+
+Every conversation is saved to `$PWD/.claude-light/<YYYYmmdd-HHMMSS>.json`
+(the raw Messages API history plus model and cwd). The file is rewritten
+after every API round trip, so a crash loses at most the request in
+flight. The directory gets a `.gitignore` containing `*` on creation, so
+transcripts stay out of the project's repository.
+
+Resuming (`-c` / `-r`) reloads the history and sends it in full on the
+next request — the API is stateless, so the first call after a resume
+pays for the whole history as input tokens. The system prompt is rebuilt
+from the current `prompt.txt`; the model is the saved one unless
+`--model` is given. The model only knows the project as it was when it
+last looked, so files edited in between may be stale in its memory.
+
+Interrupting a turn (Ctrl-C) keeps the outputs of commands that already
+finished and records the rest as `(interrupted by user)`, so the history
+stays valid for the API and can be continued or resumed. There is no
+compaction: a very long session will eventually exceed the context window.
 
 ## Authentication
 

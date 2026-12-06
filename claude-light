@@ -28,6 +28,8 @@ PROMPT_FILE = HERE / "prompt.txt"
 # Same lookup as Claude Code: $CLAUDE_CONFIG_DIR if set, else ~/.claude.
 CONFIG_DIR = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude").expanduser()
 CREDS_FILE = CONFIG_DIR / ".credentials.json"
+# Sessions are saved per project, in the directory claude-light runs in.
+SESSION_DIR = Path.cwd() / ".claude-light"
 CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
 TOKEN_URL = "https://platform.claude.com/v1/oauth/token"
 API_URL = "https://api.anthropic.com/v1/messages"
@@ -125,52 +127,180 @@ def run_bash(command, timeout):
         return f"(timed out after {timeout}s)", True
 
 
-def run_turn(token, model, system, messages):
+class Session:
+    """Conversation history persisted to $PWD/.claude-light/<id>.json.
+
+    The file is rewritten after every API round trip, so at most the
+    in-flight request is lost on a crash.
+    """
+
+    def __init__(self, path, model, messages=None):
+        self.path = path
+        self.model = model
+        self.messages = messages if messages is not None else []
+
+    @property
+    def id(self):
+        return self.path.stem
+
+    @classmethod
+    def new(cls, model):
+        return cls(SESSION_DIR / (time.strftime("%Y%m%d-%H%M%S") + ".json"), model)
+
+    @classmethod
+    def load(cls, name=None):
+        """Load session `name` (id, file name or path); latest if None."""
+        if name is None:
+            files = sorted(SESSION_DIR.glob("*.json"))
+            if not files:
+                raise SystemExit(f"no saved sessions in {SESSION_DIR}")
+            path = files[-1]
+        else:
+            path = Path(name)
+            if not path.exists():
+                path = SESSION_DIR / (name if name.endswith(".json") else name + ".json")
+            if not path.exists():
+                raise SystemExit(f"session not found: {name}")
+        data = json.loads(path.read_text(encoding="utf-8"))
+        messages = data["messages"]
+        repair(messages)
+        return cls(path, data.get("model"), messages)
+
+    def save(self):
+        if not self.messages:
+            return
+        if not SESSION_DIR.exists():
+            SESSION_DIR.mkdir()
+            # Keep transcripts out of the project's git repository.
+            (SESSION_DIR / ".gitignore").write_text("*\n")
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({
+            "version": 1,
+            "model": self.model,
+            "cwd": os.getcwd(),
+            "messages": self.messages,
+        }, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, self.path)
+
+
+def repair(messages):
+    """Make a history API-valid after an interruption or crash.
+
+    Every assistant tool_use must be answered by a tool_result in the
+    immediately following user message; missing ones are filled in as
+    "(interrupted by user)" errors.
+    """
+    i = 0
+    while i < len(messages):
+        m = messages[i]
+        if m["role"] == "assistant" and isinstance(m["content"], list):
+            ids = [b["id"] for b in m["content"] if b.get("type") == "tool_use"]
+            if ids:
+                nxt = messages[i + 1] if i + 1 < len(messages) else None
+                if nxt is None or nxt["role"] != "user":
+                    nxt = {"role": "user", "content": []}
+                    messages.insert(i + 1, nxt)
+                if isinstance(nxt["content"], str):
+                    nxt["content"] = [{"type": "text", "text": nxt["content"]}]
+                results = [b for b in nxt["content"] if b.get("type") == "tool_result"]
+                others = [b for b in nxt["content"] if b.get("type") != "tool_result"]
+                have = {b["tool_use_id"] for b in results}
+                results += [{
+                    "type": "tool_result",
+                    "tool_use_id": x,
+                    "content": "(interrupted by user)",
+                    "is_error": True,
+                } for x in ids if x not in have]
+                # tool_result blocks must precede any other content.
+                nxt["content"] = results + others
+        i += 1
+
+
+def add_user_text(messages, text):
+    """Append user input, merging into a trailing user message (e.g. the
+    tool results of an interrupted turn) to keep roles alternating."""
+    if messages and messages[-1]["role"] == "user":
+        last = messages[-1]
+        if isinstance(last["content"], str):
+            last["content"] = [{"type": "text", "text": last["content"]}]
+        last["content"].append({"type": "text", "text": text})
+    else:
+        messages.append({"role": "user", "content": text})
+
+
+def run_turn(token, system, session):
+    messages = session.messages
     start = time.monotonic()
     tot_in = tot_out = 0
-    while True:
-        resp = call_api(token, model, system, messages)
-        u = resp.get("usage") or {}
-        tot_in += (u.get("input_tokens") or 0) + (u.get("cache_read_input_tokens") or 0)
-        tot_out += u.get("output_tokens") or 0
-        messages.append({"role": "assistant", "content": resp["content"]})
-        tool_results = []
-        for block in resp["content"]:
-            if block["type"] == "text":
-                print(block["text"], flush=True)
-            elif block["type"] == "tool_use" and block["name"] == "bash":
-                cmd = block["input"].get("command", "")
-                print(f"$ {cmd}", flush=True)
-                out, is_err = run_bash(cmd, block["input"].get("timeout"))
-                tool_results.append({
-                    "type": "tool_result",
-                    "tool_use_id": block["id"],
-                    "content": out,
-                    "is_error": is_err,
-                })
-        if resp.get("stop_reason") != "tool_use" or not tool_results:
-            break
-        messages.append({"role": "user", "content": tool_results})
+    try:
+        while True:
+            resp = call_api(token, session.model, system, messages)
+            u = resp.get("usage") or {}
+            tot_in += (u.get("input_tokens") or 0) + (u.get("cache_read_input_tokens") or 0)
+            tot_out += u.get("output_tokens") or 0
+            messages.append({"role": "assistant", "content": resp["content"]})
+            tool_uses = [b for b in resp["content"] if b["type"] == "tool_use"]
+            # Results are appended in place as each command finishes, so an
+            # interrupted turn keeps the output of the commands that ran.
+            results = []
+            if tool_uses:
+                messages.append({"role": "user", "content": results})
+            session.save()
+            for block in resp["content"]:
+                if block["type"] == "text":
+                    print(block["text"], flush=True)
+                elif block["type"] == "tool_use":
+                    if block["name"] == "bash":
+                        cmd = block["input"].get("command", "")
+                        print(f"$ {cmd}", flush=True)
+                        out, is_err = run_bash(cmd, block["input"].get("timeout"))
+                    else:
+                        out, is_err = f"unknown tool: {block['name']}", True
+                    results.append({
+                        "type": "tool_result",
+                        "tool_use_id": block["id"],
+                        "content": out,
+                        "is_error": is_err,
+                    })
+            session.save()
+            if resp.get("stop_reason") != "tool_use" or not tool_uses:
+                break
+    finally:
+        repair(messages)
+        session.save()
     elapsed = time.monotonic() - start
-    print(f"-- tokens in {tot_in:,} / out {tot_out:,} | {elapsed:.1f}s --",
-          flush=True)
+    print(f"-- tokens in {tot_in:,} / out {tot_out:,} | {elapsed:.1f}s"
+          f" | session {session.id} --", flush=True)
 
 
 def main():
     ap = argparse.ArgumentParser(prog="claude-light", description="Ultra-light standalone Claude coding CLI (no Claude Code dependency)")
     ap.add_argument("prompt", nargs="?", help="one-shot task; omit for interactive mode")
-    ap.add_argument("--model", default="claude-opus-5-5")
+    ap.add_argument("--model", help="model id (default: claude-opus-5-5, or the resumed session's model)")
+    g = ap.add_mutually_exclusive_group()
+    g.add_argument("-c", "--continue", dest="cont", action="store_true",
+                   help="resume the most recent session in ./.claude-light/")
+    g.add_argument("-r", "--resume", metavar="SESSION",
+                   help="resume a specific session (id or path)")
     args = ap.parse_args()
+
+    if args.cont or args.resume:
+        session = Session.load(args.resume)
+        print(f"-- resumed session {session.id} ({len(session.messages)} messages) --",
+              flush=True)
+    else:
+        session = Session.new(None)
+    session.model = args.model or session.model or "claude-opus-5-5"
 
     token = load_token()
     system = [
         {"type": "text", "text": IDENTITY},
         {"type": "text", "text": PROMPT_FILE.read_text(encoding="utf-8")},
     ]
-    messages = []
+    messages = session.messages
     if args.prompt:
-        messages.append({"role": "user", "content": args.prompt})
-        run_turn(token, args.model, system, messages)
+        add_user_text(messages, args.prompt)
+        run_turn(token, system, session)
         return
     while True:
         try:
@@ -182,9 +312,9 @@ def main():
             continue
         if not line.strip():
             continue
-        messages.append({"role": "user", "content": line})
+        add_user_text(messages, line)
         try:
-            run_turn(token, args.model, system, messages)
+            run_turn(token, system, session)
         except KeyboardInterrupt:
             print("[interrupted]", flush=True)
 
