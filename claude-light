@@ -23,6 +23,14 @@ import urllib.request
 import urllib.error
 from pathlib import Path
 
+try:
+    # Importing readline makes input() use it for line editing. Without it
+    # the tty's cooked mode erases byte-by-byte / column-by-column, which
+    # garbles multibyte, double-width input (e.g. Japanese) on backspace.
+    import readline  # noqa: F401
+except ImportError:
+    pass
+
 HERE = Path(__file__).resolve().parent
 PROMPT_FILE = HERE / "prompt.txt"
 # Same lookup as Claude Code: $CLAUDE_CONFIG_DIR if set, else ~/.claude.
