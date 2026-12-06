@@ -4,8 +4,14 @@ A minimal Claude coding agent with **no Claude Code dependency**: a
 stdlib-only Python agent loop (`claude-light`, ~500 lines) talking
 directly to the Anthropic Messages API.
 
-- **One tool**: `bash` — there is no Read/Write/Edit; everything goes
-  through shell commands.
+- **Two tools**: `bash` — there is no Read/Write/Edit; everything goes
+  through shell commands — and `view_image`, which shows the model an
+  image file (PNG, JPEG, GIF or WebP, detected from the content).
+  Images are sent as-is, never resized by claude-light. If the API
+  rejects a request carrying a new image (too large, too many pixels,
+  malformed…), the error is printed verbatim, the image is replaced by
+  a note quoting that error, and the request is retried so the model
+  can resize/convert the file with bash and view it again.
 - **Short system prompt**: `prompt.txt` (~150 words, descriptive only,
   no prescribed workflow). Edit freely.
 - **No permission prompts**: every command the model emits is run.
@@ -54,7 +60,8 @@ Files:
 ## Sessions
 
 Every conversation is saved to `$PWD/.claude-light/<YYYYmmdd-HHMMSS>.json`
-(the raw Messages API history plus model and cwd). The file is rewritten
+(the raw Messages API history plus model and cwd; viewed images are
+stored base64-encoded, so they can make the file large). The file is rewritten
 after every API round trip, so a crash loses at most the request in
 flight. The directory gets a `.gitignore` containing `*` on creation, so
 transcripts stay out of the project's repository.
