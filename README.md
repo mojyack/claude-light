@@ -1,7 +1,7 @@
 # claude-light — ultra-light standalone coding CLI
 
 A minimal Claude coding agent with **no Claude Code dependency**: a
-stdlib-only Python agent loop (`claude-light`, ~200 lines) talking
+stdlib-only Python agent loop (`claude-light`, ~500 lines) talking
 directly to the Anthropic Messages API.
 
 - **One tool**: `bash` — there is no Read/Write/Edit; everything goes
@@ -9,9 +9,25 @@ directly to the Anthropic Messages API.
 - **Short system prompt**: `prompt.txt` (~150 words, descriptive only,
   no prescribed workflow). Edit freely.
 - **No permission prompts**: every command the model emits is run.
+- **Interruptible commands**: Ctrl-C while a command runs asks what to
+  do with it, then for a message to Claude:
+  - `k` (default) kills the command (its whole process group). The
+    partial output plus your message go back to the model and the turn
+    continues; an empty message (or a second Ctrl-C) ends the turn.
+  - `b` leaves it running in the background, so Claude can check on a
+    command that only *looks* stuck. The model gets the output so far,
+    the pid/process group and the log file the output keeps going to
+    (`.claude-light/jobs/`); an empty message asks it to check on the
+    command. When the job exits, its status is reported with the next
+    request. Jobs still running when claude-light exits are killed.
+  - `c` cancels the Ctrl-C: claude-light goes back to waiting as if
+    nothing happened (the command's timeout still counts from its start).
+
+  Commands run detached from the terminal (own session, stdin
+  `/dev/null`), so they cannot hang on a password prompt or an editor.
 - **No discovery**: no CLAUDE.md, settings, skills or plugins are loaded.
 - **Meter**: after every turn it prints tokens and elapsed time, e.g.
-  `-- tokens in 1,605 / out 210 | 3.8s --`.
+  `-- tokens in 1,605 / out 210 | 3.8s | session 20261207-013000 --`.
 
 A small task measured ~1,605 input tokens in total on the first call —
 far leaner than running inside Claude Code.
@@ -50,8 +66,9 @@ from the current `prompt.txt`; the model is the saved one unless
 `--model` is given. The model only knows the project as it was when it
 last looked, so files edited in between may be stale in its memory.
 
-Interrupting a turn (Ctrl-C) keeps the outputs of commands that already
-finished and records the rest as `(interrupted by user)`, so the history
+Ending a turn early (Ctrl-C while waiting for the API, or an empty
+message after interrupting a command) keeps the outputs of commands that
+already finished and records the rest as `(interrupted by user)`, so the history
 stays valid for the API and can be continued or resumed. There is no
 compaction: a very long session will eventually exceed the context window.
 

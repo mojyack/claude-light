@@ -14,8 +14,10 @@ server-side and has changed before.
 See README.md.
 """
 import argparse
+import atexit
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -122,17 +124,160 @@ def call_api(token, model, system, messages):
         raise SystemExit(f"API error {e.code}: {detail}")
 
 
+def ensure_session_dir():
+    if not SESSION_DIR.exists():
+        SESSION_DIR.mkdir()
+        # Keep transcripts and logs out of the project's git repository.
+        (SESSION_DIR / ".gitignore").write_text("*\n")
+
+
+class Job:
+    """A command the user chose to leave running in the background."""
+
+    def __init__(self, proc, log, command):
+        self.proc = proc
+        self.log = log
+        self.command = command
+
+
+JOBS = []  # running background jobs
+
+
 def run_bash(command, timeout):
+    """Run a command; returns (output, is_error, user_note).
+
+    user_note is None normally, or the message the user typed after
+    interrupting the command with Ctrl-C. If the user chose to end the
+    turn instead, the command is killed and KeyboardInterrupt is raised.
+
+    The command runs in its own session with stdin at /dev/null: it cannot
+    read from or grab the terminal (no hanging on a password prompt or an
+    editor), and the terminal's Ctrl-C reaches only claude-light, which
+    then decides what happens to the command's process group.
+    """
     timeout = max(1, min(int(timeout or 120), 600))
-    try:
-        p = subprocess.run(
-            ["bash", "-c", command], capture_output=True, text=True,
-            timeout=timeout, cwd=os.getcwd(),
+    start = time.monotonic()
+    ensure_session_dir()
+    (SESSION_DIR / "jobs").mkdir(exist_ok=True)
+    log = SESSION_DIR / "jobs" / f"{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}-{len(JOBS)}.log"
+    with open(log, "wb") as f:
+        p = subprocess.Popen(
+            ["bash", "-c", command], stdin=subprocess.DEVNULL,
+            stdout=f, stderr=subprocess.STDOUT, cwd=os.getcwd(),
+            start_new_session=True,
         )
-        out = p.stdout + p.stderr
-        return out[-8000:] if out else "(no output)", p.returncode != 0
-    except subprocess.TimeoutExpired:
-        return f"(timed out after {timeout}s)", True
+    note = user_note = None
+    end_turn = False
+    while True:
+        try:
+            # The deadline counts from the start, prompts included.
+            p.wait(timeout=max(0, start + timeout - time.monotonic()))
+            break
+        except subprocess.TimeoutExpired:
+            note = f"(timed out after {timeout}s)"
+            kill_group(p)
+            break
+        except KeyboardInterrupt:
+            elapsed = time.monotonic() - start
+            action, user_note = ask_after_interrupt()
+            if action == "cancel":
+                if p.poll() is not None:
+                    break  # finished while the prompt was open
+                print("[still waiting]", flush=True)
+                continue
+            if action == "bg":
+                JOBS.append(Job(p, log, command))
+                note = (f"(still running in the background after {elapsed:.0f}s:"
+                        f" pid {p.pid}, also its process group id."
+                        f" Output keeps being appended to {log.resolve()}."
+                        f" Stop it with `kill -- -{p.pid}`."
+                        f" You will be told when it exits.)")
+            else:
+                kill_group(p)
+                note = f"(killed by the user after {elapsed:.0f}s)"
+                end_turn = user_note is None
+            break
+    out = log.read_bytes().decode("utf-8", "replace")[-8000:]
+    if not any(j.proc is p for j in JOBS):
+        log.unlink(missing_ok=True)
+    if note:
+        out = (out.rstrip("\n") + "\n" if out else "") + note
+    result = (out or "(no output)", bool(note) or p.returncode != 0, user_note)
+    if end_turn:
+        raise BashInterrupted(result)
+    return result
+
+
+class BashInterrupted(KeyboardInterrupt):
+    """The user killed a command and chose to end the turn."""
+
+    def __init__(self, result):
+        super().__init__()
+        self.result = result
+
+
+def kill_group(p):
+    """SIGTERM the command's process group, SIGKILL it if still alive."""
+    for sig, grace in ((signal.SIGTERM, 2), (signal.SIGKILL, 5)):
+        try:
+            os.killpg(p.pid, sig)
+        except ProcessLookupError:
+            return
+        try:
+            p.wait(timeout=grace)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+
+
+@atexit.register
+def kill_jobs():
+    for j in JOBS:
+        if j.proc.poll() is None:
+            print(f"[killing background job pid {j.proc.pid}: {j.command}]", flush=True)
+            kill_group(j.proc)
+
+
+def finished_jobs_notice():
+    """Report background jobs that have exited since the last check."""
+    lines = []
+    for j in JOBS[:]:
+        if j.proc.poll() is not None:
+            JOBS.remove(j)
+            lines.append(f"[background job pid {j.proc.pid} exited with status"
+                         f" {j.proc.returncode}; full output in {j.log.resolve()}]")
+    return "\n".join(lines) or None
+
+
+CHECK_ON_IT = ("The command looks stuck. It is still running; check on its state"
+               " (output so far, processes) before deciding what to do.")
+
+
+def ask_after_interrupt():
+    """Ask what to do with an interrupted, still running command.
+
+    Returns (action, message): action is "kill", "bg" or "cancel" (keep
+    waiting as if Ctrl-C had not been pressed); message is the text for
+    the model, or None to end the turn (only with "kill").
+    """
+    print("[command interrupted] k: kill it / b: keep it running in the"
+          " background so Claude can check on it / c: cancel, keep waiting",
+          flush=True)
+    try:
+        choice = input("[K/b/c] ").strip().lower()
+        if choice.startswith("c"):
+            return "cancel", None
+        bg = choice.startswith("b")
+        print("message for Claude (empty: "
+              + ("ask it to check on the command" if bg else "end the turn")
+              + "):", flush=True)
+        line = input(">> ")
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return "kill", None
+    if bg:
+        return "bg", line if line.strip() else CHECK_ON_IT
+    return "kill", line if line.strip() else None
 
 
 class Session:
@@ -177,10 +322,7 @@ class Session:
     def save(self):
         if not self.messages:
             return
-        if not SESSION_DIR.exists():
-            SESSION_DIR.mkdir()
-            # Keep transcripts out of the project's git repository.
-            (SESSION_DIR / ".gitignore").write_text("*\n")
+        ensure_session_dir()
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(json.dumps({
             "version": 1,
@@ -242,6 +384,9 @@ def run_turn(token, system, session):
     tot_in = tot_out = 0
     try:
         while True:
+            notice = finished_jobs_notice()
+            if notice:
+                add_user_text(messages, notice)
             resp = call_api(token, session.model, system, messages)
             u = resp.get("usage") or {}
             tot_in += (u.get("input_tokens") or 0) + (u.get("cache_read_input_tokens") or 0)
@@ -254,14 +399,21 @@ def run_turn(token, system, session):
             if tool_uses:
                 messages.append({"role": "user", "content": results})
             session.save()
+            user_note = None  # message typed after interrupting a command
             for block in resp["content"]:
                 if block["type"] == "text":
                     print(block["text"], flush=True)
                 elif block["type"] == "tool_use":
-                    if block["name"] == "bash":
+                    end_turn = False
+                    if user_note is not None:
+                        out, is_err = "(not run: the user interrupted an earlier command)", True
+                    elif block["name"] == "bash":
                         cmd = block["input"].get("command", "")
                         print(f"$ {cmd}", flush=True)
-                        out, is_err = run_bash(cmd, block["input"].get("timeout"))
+                        try:
+                            out, is_err, user_note = run_bash(cmd, block["input"].get("timeout"))
+                        except BashInterrupted as e:
+                            (out, is_err, _), end_turn = e.result, True
                     else:
                         out, is_err = f"unknown tool: {block['name']}", True
                     results.append({
@@ -270,6 +422,11 @@ def run_turn(token, system, session):
                         "content": out,
                         "is_error": is_err,
                     })
+                    if end_turn:
+                        raise KeyboardInterrupt
+            if user_note is not None:
+                # Text after the tool_results, in the same user message.
+                results.append({"type": "text", "text": user_note})
             session.save()
             if resp.get("stop_reason") != "tool_use" or not tool_uses:
                 break
@@ -308,7 +465,10 @@ def main():
     messages = session.messages
     if args.prompt:
         add_user_text(messages, args.prompt)
-        run_turn(token, system, session)
+        try:
+            run_turn(token, system, session)
+        except KeyboardInterrupt:
+            print("[interrupted]", flush=True)
         return
     while True:
         try:
