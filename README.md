@@ -36,8 +36,18 @@ directly to the Anthropic Messages API.
   interrupt prompts yellow, errors red. Disabled when output is not a
   terminal, with `NO_COLOR` set, or `TERM=dumb`.
 - **No discovery**: no CLAUDE.md, settings, skills or plugins are loaded.
-- **Meter**: after every turn it prints tokens and elapsed time, e.g.
-  `-- tokens in 1,605 / out 210 | 3.8s | session 20261207-013000 --`.
+- **Prompt caching**: every request carries two cache breakpoints — the
+  end of the system prompt (covering the tool definitions too) and the
+  end of the newest message — so each round trip reads the previous
+  prefix from the cache instead of paying full price for the whole
+  history again. TTL is set with `--cache-ttl` (`1h` default, `5m`, or
+  `off`). Breakpoints are added to the outgoing request only, never to
+  the saved history.
+- **Meter**: after every turn it prints the input split into uncached /
+  cache read / cache write, output tokens and elapsed time, e.g.
+  `-- in 17 + cache read 800 + cache write 840 / out 40 | 3.8s | session 20261207-013000 --`
+  (summed over the turn's API calls; total prompt size is the three
+  input numbers added up).
 
 A small task measured ~1,605 input tokens in total on the first call —
 far leaner than running inside Claude Code.
@@ -48,6 +58,7 @@ far leaner than running inside Claude Code.
 claude-light                          # interactive REPL (Ctrl-D to exit)
 claude-light "fix the failing test"   # one-shot
 claude-light --model claude-sonnet-5-5 "..."   # pick a model (default: claude-opus-5-5)
+claude-light --cache-ttl 5m           # prompt cache lifetime: 1h (default) / 5m / off
 claude-light -c                       # resume the latest session in this directory
 claude-light -c "and now add tests"   # resume + one-shot follow-up
 claude-light -r 20261207-013000       # resume a specific session
@@ -71,8 +82,9 @@ flight. The directory gets a `.gitignore` containing `*` on creation, so
 transcripts stay out of the project's repository.
 
 Resuming (`-c` / `-r`) reloads the history and sends it in full on the
-next request — the API is stateless, so the first call after a resume
-pays for the whole history as input tokens. The system prompt is rebuilt
+next request — the API is stateless. Within the cache TTL of the last
+request the history is read from the prompt cache; after that the first
+call pays for the whole history again (as a cache write). The system prompt is rebuilt
 from the current `prompt.txt`; the model is the saved one unless
 `--model` is given. The model only knows the project as it was when it
 last looked, so files edited in between may be stale in its memory.

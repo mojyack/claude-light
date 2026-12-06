@@ -152,7 +152,32 @@ def load_token():
     return oauth["accessToken"]
 
 
-def call_api(token, model, system, messages):
+def with_cache_markers(system, messages, ttl):
+    """Return copies of system/messages with prompt-cache breakpoints.
+
+    One marker on the last system block (tools render before system, so
+    it covers them too) and one on the last block of the newest message,
+    so each request reads the previous request's prefix from the cache
+    and writes the new tail. The stored history is never modified.
+    ttl: "5m", "1h", or None (no caching).
+    """
+    if ttl is None:
+        return system, messages
+    cc = {"type": "ephemeral"} if ttl == "5m" else {"type": "ephemeral", "ttl": ttl}
+    system = system[:-1] + [dict(system[-1], cache_control=cc)]
+    if messages:
+        last = messages[-1]
+        content = last["content"]
+        if isinstance(content, str):
+            content = [{"type": "text", "text": content}]
+        if content:
+            content = content[:-1] + [dict(content[-1], cache_control=cc)]
+            messages = messages[:-1] + [dict(last, content=content)]
+    return system, messages
+
+
+def call_api(token, model, system, messages, cache_ttl=None):
+    system, messages = with_cache_markers(system, messages, cache_ttl)
     body = json.dumps({
         "model": model,
         "max_tokens": 16384,
@@ -471,10 +496,10 @@ def add_user_text(messages, text):
         messages.append({"role": "user", "content": text})
 
 
-def run_turn(token, system, session):
+def run_turn(token, system, session, cache_ttl):
     messages = session.messages
     start = time.monotonic()
-    tot_in = tot_out = 0
+    tot_in = tot_read = tot_write = tot_out = 0
     # tool_result blocks with images the API has not accepted yet.
     new_images = []
     try:
@@ -483,7 +508,7 @@ def run_turn(token, system, session):
             if notice:
                 add_user_text(messages, notice)
             try:
-                resp = call_api(token, session.model, system, messages)
+                resp = call_api(token, session.model, system, messages, cache_ttl)
             except ApiError as e:
                 if e.code != 400 or not new_images:
                     raise SystemExit(c(ERROR, str(e), ERR_COLOR))
@@ -505,7 +530,10 @@ def run_turn(token, system, session):
                 continue
             new_images = []
             u = resp.get("usage") or {}
-            tot_in += (u.get("input_tokens") or 0) + (u.get("cache_read_input_tokens") or 0)
+            # input_tokens is only the uncached part of the prompt.
+            tot_in += u.get("input_tokens") or 0
+            tot_read += u.get("cache_read_input_tokens") or 0
+            tot_write += u.get("cache_creation_input_tokens") or 0
             tot_out += u.get("output_tokens") or 0
             messages.append({"role": "assistant", "content": resp["content"]})
             tool_uses = [b for b in resp["content"] if b["type"] == "tool_use"]
@@ -556,7 +584,8 @@ def run_turn(token, system, session):
         repair(messages)
         session.save()
     elapsed = time.monotonic() - start
-    print(c(META, f"-- tokens in {tot_in:,} / out {tot_out:,} | {elapsed:.1f}s"
+    print(c(META, f"-- in {tot_in:,} + cache read {tot_read:,}"
+          f" + cache write {tot_write:,} / out {tot_out:,} | {elapsed:.1f}s"
           f" | session {session.id} --"), flush=True)
 
 
@@ -564,6 +593,8 @@ def main():
     ap = argparse.ArgumentParser(prog="claude-light", description="Ultra-light standalone Claude coding CLI (no Claude Code dependency)")
     ap.add_argument("prompt", nargs="?", help="one-shot task; omit for interactive mode")
     ap.add_argument("--model", help="model id (default: claude-opus-5-5, or the resumed session's model)")
+    ap.add_argument("--cache-ttl", choices=["1h", "5m", "off"], default="1h",
+                    help="prompt cache lifetime (default: 1h; off disables caching)")
     g = ap.add_mutually_exclusive_group()
     g.add_argument("-c", "--continue", dest="cont", action="store_true",
                    help="resume the most recent session in ./.claude-light/")
@@ -578,6 +609,7 @@ def main():
     else:
         session = Session.new(None)
     session.model = args.model or session.model or "claude-opus-5-5"
+    cache_ttl = None if args.cache_ttl == "off" else args.cache_ttl
 
     token = load_token()
     system = [
@@ -588,7 +620,7 @@ def main():
     if args.prompt:
         add_user_text(messages, args.prompt)
         try:
-            run_turn(token, system, session)
+            run_turn(token, system, session, cache_ttl)
         except KeyboardInterrupt:
             print(c(META, "[interrupted]"), flush=True)
         return
@@ -604,7 +636,7 @@ def main():
             continue
         add_user_text(messages, line)
         try:
-            run_turn(token, system, session)
+            run_turn(token, system, session, cache_ttl)
         except KeyboardInterrupt:
             print(c(META, "[interrupted]"), flush=True)
 
