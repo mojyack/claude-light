@@ -124,8 +124,11 @@ after every API round trip, so a crash loses at most the request in
 flight. The directory gets a `.gitignore` containing `*` on creation, so
 transcripts stay out of the project's repository.
 
-Resuming (`-c` / `-r`) reloads the history and sends it in full on the
-next request — the API is stateless. Within the cache TTL of the last
+Resuming (`-c` / `-r`) first prints the conversation so far the way it
+was shown live — your messages, `[event]` messages, Claude's text and
+the `[bash]` / `[image]` calls (command output was never printed, so it
+is not printed now either). It then reloads the history and sends it in
+full on the next request — the API is stateless. Within the cache TTL of the last
 request the history is read from the prompt cache; after that the first
 call pays for the whole history again (as a cache write). The system prompt is rebuilt
 from the current `prompt.txt`; the model is the saved one unless

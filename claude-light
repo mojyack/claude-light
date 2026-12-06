@@ -849,6 +849,40 @@ def add_user_text(messages, text):
         messages.append({"role": "user", "content": text})
 
 
+def show_tool_use(block):
+    """Print a tool call the way it is shown when it runs."""
+    inp = block.get("input") or {}
+    if block["name"] == "bash":
+        bg = " &" if inp.get("background") else ""
+        print(c(TOOL, f"[bash{bg}] {inp.get('command', '')}"), flush=True)
+    elif block["name"] == "view_image":
+        print(c(TOOL, f"[image] {inp.get('path', '')}"), flush=True)
+    else:
+        print(c(TOOL, f"[{block['name']}]"), flush=True)
+
+
+def show_history(messages):
+    """Print a resumed conversation as it looked when it happened: user
+    input, events, Claude's text and tool calls (tool output was never
+    shown, so it is not shown now either)."""
+    for m in messages:
+        content = m["content"]
+        if isinstance(content, str):
+            content = [{"type": "text", "text": content}]
+        for block in content:
+            kind = block.get("type")
+            if m["role"] == "user" and kind == "text":
+                text = block["text"]
+                if text.startswith("[event] "):
+                    print(c(EVENT, text), flush=True)
+                else:
+                    print(c(PROMPT, "> ") + c(USER, text), flush=True)
+            elif m["role"] == "assistant" and kind == "text":
+                print(block["text"], flush=True)
+            elif kind == "tool_use":
+                show_tool_use(block)
+
+
 def run_turn(system, session, cache):
     messages = session.messages
     start = time.monotonic()
@@ -901,18 +935,17 @@ def run_turn(system, session, cache):
                     if user_note is not None:
                         out, is_err = "(not run: the user interrupted an earlier command)", True
                     elif block["name"] == "bash":
-                        cmd = block["input"].get("command", "")
-                        bg = bool(block["input"].get("background"))
-                        print(c(TOOL, f"[bash{' &' if bg else ''}] {cmd}"), flush=True)
+                        show_tool_use(block)
                         try:
                             out, is_err, user_note = run_bash(
-                                cmd, block["input"].get("timeout"), bg)
+                                block["input"].get("command", ""),
+                                block["input"].get("timeout"),
+                                bool(block["input"].get("background")))
                         except BashInterrupted as e:
                             (out, is_err, _), end_turn = e.result, True
                     elif block["name"] == "view_image":
-                        path = block["input"].get("path", "")
-                        print(c(TOOL, f"[image] {path}"), flush=True)
-                        out, is_err = view_image(path)
+                        show_tool_use(block)
+                        out, is_err = view_image(block["input"].get("path", ""))
                     else:
                         out, is_err = f"unknown tool: {block['name']}", True
                     results.append({
@@ -1025,6 +1058,7 @@ def main():
 
     if args.cont or args.resume:
         session = Session.load(args.resume)
+        show_history(session.messages)
         print(c(META, f"-- resumed session {session.id} ({len(session.messages)} messages) --"),
               flush=True)
     else:
