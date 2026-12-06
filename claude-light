@@ -6,7 +6,8 @@ using only the Python standard library: a bash tool (foreground or
 background, with background output delivered back as events) and an
 image viewer, a near-empty system prompt (optional prompt.txt next to this script), no
 permission prompts, prompt caching with idle keep-alive, and a single
-poll() loop for the prompt, job events and keep-alive (no threads).
+poll() loop for the prompt, job events and keep-alive (no threads;
+the waiting indicator is redrawn by SIGALRM).
 
 Auth: reuses the Claude plan OAuth credentials that a Claude Code login
 left in $CLAUDE_CONFIG_DIR/.credentials.json (default ~/.claude): access
@@ -74,6 +75,46 @@ def ask(prompt, prompt_kind):
     finally:
         sys.stdout.write("\033[0m")
         sys.stdout.flush()
+
+
+class Activity:
+    """A transient status line saying what claude-light is waiting for
+    (the API or a command) and for how long, redrawn by SIGALRM (no
+    threads: blocking calls are retried after the handler, PEP 475).
+    Only on a terminal; erased again before anything else is printed.
+    """
+
+    FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+
+    def __init__(self, label, kind, start=None):
+        self.label, self.kind = label, kind
+        self.start = time.monotonic() if start is None else start
+        self.frame = 0
+        self.on = False
+
+    def _draw(self, *_):
+        if not self.on:
+            return
+        spin = self.FRAMES[self.frame % len(self.FRAMES)]
+        self.frame += 1
+        secs = time.monotonic() - self.start
+        sys.stdout.write(f"\r\033[K{c(self.kind, f'{spin} {self.label} {secs:.0f}s')}")
+        sys.stdout.flush()
+
+    def __enter__(self):
+        if COLOR:
+            self.on = True
+            signal.signal(signal.SIGALRM, self._draw)
+            self._draw()
+            signal.setitimer(signal.ITIMER_REAL, 0.1, 0.1)
+        return self
+
+    def __exit__(self, *_):
+        if self.on:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            self.on = False
+            sys.stdout.write("\r\033[K")
+            sys.stdout.flush()
 
 
 PENDING = object()  # LineReader.feed(): no complete line yet
@@ -368,7 +409,8 @@ def call_api(model, system, messages, cache):
         "messages": messages,
     }
     started = time.monotonic()
-    resp = post(body)
+    with Activity("waiting for Claude", META):
+        resp = post(body)
     cache.record(body, started, resp.get("usage") or {})
     return resp
 
@@ -379,7 +421,8 @@ def keep_cache_alive(cache):
     so only a cache read is billed and the conversation is unchanged."""
     started = time.monotonic()
     try:
-        resp = post(dict(cache.body, max_tokens=0))
+        with Activity("refreshing the prompt cache", META):
+            resp = post(dict(cache.body, max_tokens=0))
     except (ApiError, OSError, KeyboardInterrupt) as e:
         cache.retry_at = time.monotonic() + 60
         print(c(ERROR, f"[cache keep-alive failed: {e}]"), flush=True)
@@ -601,7 +644,8 @@ def run_bash(command, timeout, background=False):
     while True:
         try:
             # The deadline counts from the start, prompts included.
-            p.wait(timeout=max(0, start + timeout - time.monotonic()))
+            with Activity("running command", TOOL, start):
+                p.wait(timeout=max(0, start + timeout - time.monotonic()))
             break
         except subprocess.TimeoutExpired:
             note = f"(timed out after {timeout}s)"

@@ -39,6 +39,12 @@ directly to the Anthropic Messages API.
   uncolored, tool calls (`[bash]` / `[image]`) cyan, status lines dim,
   interrupt prompts yellow, errors red. Disabled when output is not a
   terminal, with `NO_COLOR` set, or `TERM=dumb`.
+- **Activity indicator**: while claude-light waits, a spinner line says
+  for what and for how long — `waiting for Claude 12s` (dim) during an
+  API request, `running command 3s` (cyan) while a foreground command
+  runs. It is erased before anything else is printed, and shown only
+  when color is enabled. It is redrawn from a SIGALRM timer, so
+  claude-light still runs no threads.
 - **Background jobs and events**: the model can start a command with
   `background: true` (or you can push a running one there with Ctrl-C,
   `b`). While you are idle at the prompt, the job's new output and its
