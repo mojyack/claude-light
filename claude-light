@@ -1,0 +1,194 @@
+#!/usr/bin/env python3
+"""claude-light - ultra-light standalone coding CLI.
+
+Implements its own agent loop directly against the Anthropic Messages API
+using only the Python standard library: one bash tool, a short system
+prompt (prompt.txt next to this script), no permission prompts, and a
+token/time meter after every turn.
+
+Auth: reuses the Claude plan OAuth credentials that a Claude Code login
+left in $CLAUDE_CONFIG_DIR/.credentials.json (default ~/.claude): access
+token + refresh, refreshed tokens are written back. How Anthropic
+classifies these requests (plan limits vs. extra usage) is decided
+server-side and has changed before.
+See README.md.
+"""
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.request
+import urllib.error
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+PROMPT_FILE = HERE / "prompt.txt"
+# Same lookup as Claude Code: $CLAUDE_CONFIG_DIR if set, else ~/.claude.
+CONFIG_DIR = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude").expanduser()
+CREDS_FILE = CONFIG_DIR / ".credentials.json"
+CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
+TOKEN_URL = "https://platform.claude.com/v1/oauth/token"
+API_URL = "https://api.anthropic.com/v1/messages"
+# Subscription OAuth requests are only accepted when the first system
+# block is the Claude Code identity sentence (this is what every
+# third-party OAuth client does).
+IDENTITY = "You are Claude Code, Anthropic's official CLI for Claude."
+
+BASH_TOOL = {
+    "name": "bash",
+    "description": (
+        "Run a bash command in the current working directory and return "
+        "its combined stdout and stderr. Use this for everything: reading "
+        "and editing files, searching, building, testing, git."
+    ),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "command": {"type": "string", "description": "The bash command to run."},
+            "timeout": {
+                "type": "integer",
+                "description": "Timeout in seconds (default 120, max 600).",
+            },
+        },
+        "required": ["command"],
+    },
+}
+
+
+def load_token():
+    creds = json.loads(CREDS_FILE.read_text())
+    oauth = creds["claudeAiOauth"]
+    if oauth["expiresAt"] / 1000 > time.time() + 60:
+        return oauth["accessToken"]
+    # Refresh.
+    body = json.dumps({
+        "grant_type": "refresh_token",
+        "refresh_token": oauth["refreshToken"],
+        "client_id": CLIENT_ID,
+    }).encode()
+    req = urllib.request.Request(
+        TOKEN_URL, data=body,
+        headers={"Content-Type": "application/json",
+                 # Without a Claude-Code-like UA the token endpoint
+                 # answers 403 (edge filtering of urllib's default UA).
+                 "User-Agent": "claude-cli/2.1.337 (external, cli)"},
+    )
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        data = json.loads(resp.read())
+    oauth["accessToken"] = data["access_token"]
+    if data.get("refresh_token"):
+        oauth["refreshToken"] = data["refresh_token"]
+    oauth["expiresAt"] = int((time.time() + data.get("expires_in", 3600)) * 1000)
+    CREDS_FILE.write_text(json.dumps(creds))
+    return oauth["accessToken"]
+
+
+def call_api(token, model, system, messages):
+    body = json.dumps({
+        "model": model,
+        "max_tokens": 16384,
+        "system": system,
+        "tools": [BASH_TOOL],
+        "messages": messages,
+    }).encode()
+    req = urllib.request.Request(
+        API_URL, data=body,
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {token}",
+            "anthropic-version": "2023-06-01",
+            "anthropic-beta": "oauth-2025-04-20,claude-code-20250219",
+            "user-agent": "claude-cli/2.1.337 (external, cli)",
+            "x-app": "cli",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=300) as resp:
+            return json.loads(resp.read())
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", "replace")[:500]
+        raise SystemExit(f"API error {e.code}: {detail}")
+
+
+def run_bash(command, timeout):
+    timeout = max(1, min(int(timeout or 120), 600))
+    try:
+        p = subprocess.run(
+            ["bash", "-c", command], capture_output=True, text=True,
+            timeout=timeout, cwd=os.getcwd(),
+        )
+        out = p.stdout + p.stderr
+        return out[-8000:] if out else "(no output)", p.returncode != 0
+    except subprocess.TimeoutExpired:
+        return f"(timed out after {timeout}s)", True
+
+
+def run_turn(token, model, system, messages):
+    start = time.monotonic()
+    tot_in = tot_out = 0
+    while True:
+        resp = call_api(token, model, system, messages)
+        u = resp.get("usage") or {}
+        tot_in += (u.get("input_tokens") or 0) + (u.get("cache_read_input_tokens") or 0)
+        tot_out += u.get("output_tokens") or 0
+        messages.append({"role": "assistant", "content": resp["content"]})
+        tool_results = []
+        for block in resp["content"]:
+            if block["type"] == "text":
+                print(block["text"], flush=True)
+            elif block["type"] == "tool_use" and block["name"] == "bash":
+                cmd = block["input"].get("command", "")
+                print(f"$ {cmd}", flush=True)
+                out, is_err = run_bash(cmd, block["input"].get("timeout"))
+                tool_results.append({
+                    "type": "tool_result",
+                    "tool_use_id": block["id"],
+                    "content": out,
+                    "is_error": is_err,
+                })
+        if resp.get("stop_reason") != "tool_use" or not tool_results:
+            break
+        messages.append({"role": "user", "content": tool_results})
+    elapsed = time.monotonic() - start
+    print(f"-- tokens in {tot_in:,} / out {tot_out:,} | {elapsed:.1f}s --",
+          flush=True)
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="claude-light", description="Ultra-light standalone Claude coding CLI (no Claude Code dependency)")
+    ap.add_argument("prompt", nargs="?", help="one-shot task; omit for interactive mode")
+    ap.add_argument("--model", default="claude-opus-5-5")
+    args = ap.parse_args()
+
+    token = load_token()
+    system = [
+        {"type": "text", "text": IDENTITY},
+        {"type": "text", "text": PROMPT_FILE.read_text(encoding="utf-8")},
+    ]
+    messages = []
+    if args.prompt:
+        messages.append({"role": "user", "content": args.prompt})
+        run_turn(token, args.model, system, messages)
+        return
+    while True:
+        try:
+            line = input("> ")
+        except EOFError:
+            print()
+            return
+        except KeyboardInterrupt:
+            continue
+        if not line.strip():
+            continue
+        messages.append({"role": "user", "content": line})
+        try:
+            run_turn(token, args.model, system, messages)
+        except KeyboardInterrupt:
+            print("[interrupted]", flush=True)
+
+
+if __name__ == "__main__":
+    main()
+

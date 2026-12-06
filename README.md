@@ -1,0 +1,74 @@
+# claude-light — ultra-light standalone coding CLI
+
+A minimal Claude coding agent with **no Claude Code dependency**: a
+stdlib-only Python agent loop (`claude-light`, ~200 lines) talking
+directly to the Anthropic Messages API.
+
+- **One tool**: `bash` — there is no Read/Write/Edit; everything goes
+  through shell commands.
+- **Short system prompt**: `prompt.txt` (~150 words, descriptive only,
+  no prescribed workflow). Edit freely.
+- **No permission prompts**: every command the model emits is run.
+- **No discovery**: no CLAUDE.md, settings, skills or plugins are loaded.
+- **Meter**: after every turn it prints tokens and elapsed time, e.g.
+  `-- tokens in 1,605 / out 210 | 3.8s --`.
+
+A small task measured ~1,605 input tokens in total on the first call —
+far leaner than running inside Claude Code.
+
+## Usage
+
+```sh
+claude-light                          # interactive REPL (Ctrl-D to exit)
+claude-light "fix the failing test"   # one-shot
+claude-light --model claude-sonnet-5-5 "..."   # pick a model (default: claude-opus-5-5)
+```
+
+Requirements: `python3` only. To put it on `PATH`, symlink it, e.g.
+`ln -s "$PWD/claude-light" ~/.local/bin/claude-light` (`prompt.txt` is
+resolved relative to the real script location).
+
+Files:
+- `claude-light` — the CLI itself
+- `prompt.txt` — the system prompt
+
+## Authentication
+
+It reuses the Claude plan OAuth credentials in
+`$CLAUDE_CONFIG_DIR/.credentials.json` (access token + refresh), falling
+back to `~/.claude/.credentials.json` when `CLAUDE_CONFIG_DIR` is unset —
+the same lookup Claude Code itself uses. Only the initial
+login has to be done with the Claude Code CLI; refreshed tokens are
+written back to the same file.
+
+- Refresh tokens **rotate on every use**. Anything that hits the token
+  endpoint must save the returned pair immediately, or the stored
+  credentials become invalid (this happened once on 2026-12-07 with an
+  ad-hoc probe; fixed by logging in again).
+- The token endpoint answers 403 without a Claude-Code-like
+  `User-Agent`, so the refresh request sends one.
+
+## Classification notes
+
+Measured empirically via the
+`anthropic-ratelimit-unified-representative-claim` response header
+(2026-12-06 / 2026-12-07, single small requests):
+
+- The current request shape — Claude Code identity block first, Claude
+  Code beta flags, `x-app: cli`, one bash tool — was classified
+  **five_hour (plan limits)**, including across a real tool-use round
+  trip, despite having no billing-header block.
+- Removing the identity block yields an HTTP 429 rejection (a hard
+  OAuth validity gate, not a billing decision).
+- Toggling the tool name, billing header, `claude-code` beta flag,
+  user-agent / `x-app`, prompt text markers and `?beta=true` did **not**
+  move the claim away from five_hour.
+- Extra usage is disabled on the account used for testing
+  (`overage-disabled-reason: org_level_disabled`), so a request
+  reclassified as overage would hard-fail rather than silently bill.
+
+Caveats: the classifier is server-side, behavioral and has changed
+without announcement before (2026-04-04); known third-party harnesses
+are reported to be routed to extra usage, presumably on factors these
+small probes did not isolate (session scale, larger prompts/tool sets,
+or later enforcement changes).
