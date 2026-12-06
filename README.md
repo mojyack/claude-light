@@ -31,6 +31,10 @@ directly to the Anthropic Messages API.
 
   Commands run detached from the terminal (own session, stdin
   `/dev/null`), so they cannot hang on a password prompt or an editor.
+- **Colored output**: your input bold (green `> ` prompt), Claude's text
+  uncolored, tool calls (`[bash]` / `[image]`) cyan, status lines dim,
+  interrupt prompts yellow, errors red. Disabled when output is not a
+  terminal, with `NO_COLOR` set, or `TERM=dumb`.
 - **No discovery**: no CLAUDE.md, settings, skills or plugins are loaded.
 - **Meter**: after every turn it prints tokens and elapsed time, e.g.
   `-- tokens in 1,605 / out 210 | 3.8s | session 20261207-013000 --`.
