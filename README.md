@@ -40,6 +40,12 @@ change provider.
 `--cache-ttl` and `/keepalive` apply to Claude; Codex, Antigravity and Muse
 manage caching automatically and send no idle keep-alive requests.
 
+A reply the API refuses (`refusal`, or a provider's safety filter) or cuts
+off (`max_tokens`, context window) ends the turn with a `[stopped]`
+line; its tool calls are not run, and a one-shot run exits with status 1.
+A refusal usually repeats while what triggered it stays in the
+conversation: `/goto` back to before it.
+
 Muse (`muse-chat`) is not a completion API but Meta's Muse agent, which keeps
 each conversation on its server, so it works differently:
 

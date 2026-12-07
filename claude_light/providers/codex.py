@@ -94,10 +94,12 @@ def post(body):
 
 def normalize(response):
     blocks = []
+    refused = False
     for item in response.get("output", []):
         blocks.append({"type": "codex_item", "item": item})
         if item["type"] == "message":
             for content in item.get("content", []):
+                refused = refused or content["type"] == "refusal"
                 if content["type"] in ("output_text", "refusal"):
                     blocks.append({"type": "text", "text": content.get("text", content.get("refusal", ""))})
         elif item["type"] == "function_call":
@@ -111,8 +113,9 @@ def normalize(response):
                            "name": item["name"], "input": arguments})
     usage = response.get("usage") or {}
     cached = (usage.get("input_tokens_details") or {}).get("cached_tokens", 0)
+    tool_use = any(b["type"] == "tool_use" for b in blocks)
     return {"content": blocks,
-            "stop_reason": "tool_use" if any(b["type"] == "tool_use" for b in blocks) else "end_turn",
+            "stop_reason": "refusal" if refused else "tool_use" if tool_use else "end_turn",
             "usage": {"input_tokens": max(0, usage.get("input_tokens", 0) - cached),
                       "cache_read_input_tokens": cached, "output_tokens": usage.get("output_tokens", 0)}}
 

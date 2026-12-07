@@ -2,7 +2,7 @@
 import argparse
 import select
 import sys
-from .agent import run_turn, show_history
+from .agent import NORMAL_STOPS, run_turn, show_history
 from .cache import CacheState, AutoCacheState
 from .messages import add_input, repair
 from .providers import agy, anthropic, codex, muse_chat
@@ -174,13 +174,15 @@ def main():
 
     def turn():
         try:
-            run_turn(system, session, cache, provider)
+            return run_turn(system, session, cache, provider)
         except KeyboardInterrupt:
             say("[interrupted]", META)
 
     if args.prompt:
         add_input(session.messages, args.prompt)
-        turn()
+        # A refused or cut-off reply fails a one-shot run.
+        if turn() not in NORMAL_STOPS:
+            sys.exit(1)
         return
     lr = LineReader()
     typed = ""

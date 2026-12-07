@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 import time
 import unittest
@@ -117,11 +118,65 @@ class AgentIntegration(unittest.TestCase):
         self.assertTrue(cache.cached)
         self.assertNotIn('cache_control', session.messages[0])
 
+    def anthropic_transport(self, outputs):
+        def transport(request, **kwargs):
+            result = outputs.pop(0)
+            result['usage'] = {"input_tokens": 30, "output_tokens": 10}
+            return WireResponse(result, sse=False)
+        return patch.object(anthropic.urllib.request, 'urlopen', side_effect=transport)
+
     def test_session_dir_is_outside_the_working_directory(self):
         with patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / 'state')}):
             d = sessions.session_dir(Path('/work/my project'))
         self.assertEqual(d, self.root / 'state/claude-light/sessions/%2Fwork%2Fmy%20project')
         self.assertNotEqual(sessions.session_dir(Path('/a-b')), sessions.session_dir(Path('/a/b')))
+
+    def test_refused_reply_is_reported_and_its_tool_calls_not_run(self):
+        marker = self.root / 'ran'
+        outputs = [{"content": [{"type": "thinking", "thinking": "", "signature": "s"},
+                                {"type": "tool_use", "id": "t1", "name": "bash",
+                                 "input": {"command": f"touch {marker}"}}],
+                    "stop_reason": "refusal"}]
+        session = sessions.Session.new()
+        session.model = anthropic.DEFAULT_MODEL
+        session.messages.append({"role": "user", "content": "run"})
+        with patch.object(anthropic, 'load_token', return_value='fake'), self.anthropic_transport(outputs):
+            stop = run_turn([{"type": "text", "text": anthropic.IDENTITY}], session, CacheState('1h'), anthropic)
+        self.assertEqual(stop, 'refusal')
+        self.assertFalse(marker.exists())
+        # No empty or tool-call-only assistant message is left behind.
+        self.assertEqual(session.messages, [{"role": "user", "content": "run"}])
+        self.assertIn('[stopped] refusal: ', sys.stdout.getvalue())
+
+    def test_cut_off_reply_keeps_its_text_and_fails_a_one_shot_run(self):
+        outputs = [{"content": [{"type": "text", "text": "partial"},
+                                {"type": "tool_use", "id": "t1", "name": "bash", "input": {}}],
+                    "stop_reason": "max_tokens"}]
+        with patch('sys.argv', ['claude-light', 'go']), patch.object(anthropic, 'load_token', return_value='fake'), \
+                self.anthropic_transport(outputs), self.assertRaises(SystemExit) as error:
+            cli.main()
+        self.assertEqual(error.exception.code, 1)
+        saved = sessions.Session.load()
+        self.assertEqual(saved.messages[-1], {"role": "assistant", "content": [{"type": "text", "text": "partial"}]})
+
+    def test_empty_reply_is_not_saved(self):
+        outputs = [{"content": [], "stop_reason": "end_turn"}]
+        session = sessions.Session.new()
+        session.model = anthropic.DEFAULT_MODEL
+        session.messages.append({"role": "user", "content": "hi"})
+        with patch.object(anthropic, 'load_token', return_value='fake'), self.anthropic_transport(outputs):
+            stop = run_turn([{"type": "text", "text": anthropic.IDENTITY}], session, CacheState('1h'), anthropic)
+        self.assertEqual(stop, 'end_turn')
+        self.assertEqual(len(session.messages), 1)
+
+    def test_codex_and_agy_report_refusals_and_filters(self):
+        refusal = {"type": "message", "id": "m", "role": "assistant", "status": "completed",
+                   "content": [{"type": "refusal", "refusal": "no"}]}
+        self.assertEqual(codex.normalize(response([refusal]))['stop_reason'], 'refusal')
+        self.assertEqual(codex.normalize(response([text_item('ok')]))['stop_reason'], 'end_turn')
+        self.assertEqual(agy.normalize([{"text": "x"}], {}, "SAFETY")['stop_reason'], 'safety')
+        self.assertEqual(agy.normalize([{"text": "x"}], {}, "MAX_TOKENS")['stop_reason'], 'max_tokens')
+        self.assertEqual(agy.normalize([{"text": "x"}], {}, "STOP")['stop_reason'], 'end_turn')
 
     def test_cli_selects_provider_and_resumes_it(self):
         args = ['claude-light', '--provider', 'codex', '--model', 'gpt-6.1-terra-high', 'hello']

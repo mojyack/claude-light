@@ -37,8 +37,23 @@ def show_history(messages):
                 show_tool_use(block)
 
 
+# Stop reasons of a reply that ended as the model meant it to.
+NORMAL_STOPS = ("end_turn", "tool_use", "stop_sequence")
+STOP_NOTES = {
+    "refusal": "the API refused to continue. Something in the conversation"
+               " (often a tool output) triggers it and will keep doing so;"
+               " /goto back to before it",
+    "max_tokens": "the reply hit the output token limit",
+    "model_context_window_exceeded": "the conversation fills the model's context window",
+}
+
+
 def run_turn(system, session, cache, provider):
+    """Run the agent loop until the model ends its turn. Returns the stop
+    reason of the last reply; anything but NORMAL_STOPS means the reply
+    was cut off or refused, which is shown to the user."""
     messages = session.messages
+    stop = None
     start = time.monotonic()
     totals = [0, 0, 0, 0]  # uncached in, cache read, cache write, out
     # tool_result blocks with images the API has not accepted yet.
@@ -68,8 +83,18 @@ def run_turn(system, session, cache, provider):
             new_images = []
             # input_tokens is only the uncached part of the prompt.
             totals = [t + n for t, n in zip(totals, usage_counts(resp.get("usage")))]
-            messages.append({"role": "assistant", "content": resp["content"]})
-            tool_uses = [b for b in resp["content"] if b["type"] == "tool_use"]
+            stop = resp.get("stop_reason")
+            content = resp["content"]
+            if stop not in NORMAL_STOPS:
+                # Tool calls of a cut-off or refused reply may be incomplete:
+                # don't run them. A reply left without text is dropped (an
+                # empty assistant message would make the next request invalid).
+                content = [b for b in content if b["type"] != "tool_use"]
+                if not any(b["type"] == "text" and b["text"].strip() for b in content):
+                    content = []
+            if content:
+                messages.append({"role": "assistant", "content": content})
+            tool_uses = [b for b in content if b["type"] == "tool_use"]
             # Results are appended in place as each command finishes, so an
             # interrupted turn keeps the output of the commands that ran.
             results = []
@@ -77,7 +102,7 @@ def run_turn(system, session, cache, provider):
                 messages.append({"role": "user", "content": results})
             session.save()
             user_note = None  # message typed after interrupting a command
-            for block in resp["content"]:
+            for block in content:
                 if block["type"] == "text":
                     say(render_text(block["text"]))
                 elif block["type"] == "tool_use":
@@ -112,7 +137,11 @@ def run_turn(system, session, cache, provider):
                 # Text after the tool_results, in the same user message.
                 results.append({"type": "text", "text": user_note})
             session.save()
-            if resp.get("stop_reason") != "tool_use" or not tool_uses:
+            if stop not in NORMAL_STOPS:
+                note = STOP_NOTES.get(stop, "the reply was cut off")
+                say(f"[stopped] {stop}: {note}", ERROR)
+                break
+            if stop != "tool_use" or not tool_uses:
                 break
     finally:
         repair(messages)
@@ -123,5 +152,6 @@ def run_turn(system, session, cache, provider):
               if getattr(provider, "REPORTS_CACHE", True) else "")
     say(f"-- in {tot_in:,}{cached} / out {tot_out:,} | {elapsed:.1f}s"
         f" | session {session.id} --", META)
+    return stop
 
 

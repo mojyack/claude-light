@@ -252,8 +252,16 @@ def normalize(parts, usage, finish):
     if not any(b["type"] in ("text", "tool_use") for b in blocks) and finish != "STOP":
         raise ApiError(502, f"Antigravity finished with {finish} and no output")
     cached = usage.get("cachedContentTokenCount") or 0
+    if finish == "MAX_TOKENS":
+        stop = "max_tokens"
+    elif finish != "STOP":  # SAFETY, RECITATION, ...: cut off by a filter
+        stop = finish.lower()
+    elif any(b["type"] == "tool_use" for b in blocks):
+        stop = "tool_use"
+    else:
+        stop = "end_turn"
     return {"content": blocks,
-            "stop_reason": "tool_use" if any(b["type"] == "tool_use" for b in blocks) else "end_turn",
+            "stop_reason": stop,
             "usage": {"input_tokens": max(0, (usage.get("promptTokenCount") or 0) - cached),
                       "cache_read_input_tokens": cached,
                       "output_tokens": (usage.get("candidatesTokenCount") or 0)
