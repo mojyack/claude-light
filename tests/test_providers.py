@@ -15,7 +15,7 @@ from claude_light import cli, sessions, tools
 from claude_light.agent import run_turn
 from claude_light.cache import AutoCacheState, CacheState
 from claude_light.messages import repair
-from claude_light.providers import agy, agy_auth, anthropic, codex, codex_auth
+from claude_light.providers import agy, agy_auth, anthropic, codex, codex_auth, muse_chat, muse_gateway
 from claude_light.providers.base import ApiError
 
 
@@ -413,3 +413,243 @@ class AgyAuthTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class FakeMuse:
+    """Stand-in for muse_gateway.Gateway: scripted turns, recorded requests.
+
+    Each item of `turns` answers one /chat/stream: Muse's reply text, or a
+    dict with "text" and "extra" (more events), or "interrupt" (the user
+    presses Ctrl-C once the message is delivered)."""
+
+    def __init__(self, turns, history=None):
+        self.turns = list(turns)
+        self.history = history if history is not None else []
+        self.sent, self.calls = [], []
+        self.streams = {}
+        self.next_id = 1
+        self.seq = 100
+        self.sub = None
+        self.queued = []
+        self.interrupt = False
+
+    def _stream(self):
+        sid = self.next_id
+        self.next_id += 1
+        self.streams[sid] = muse_gateway.Stream()
+        return sid
+
+    def _push(self, sid, events):
+        for ev in events:
+            self.seq += 1
+            ev.setdefault("seq", self.seq)
+            self.streams[sid].buf += json.dumps(ev).encode() + b"\n"
+
+    def _turn(self, body):
+        chat = body["session_id"]
+        self.sent.append(body)
+        turn = self.turns.pop(0)
+        payload = lambda **kw: {"session_id": chat, **kw}
+        events = [{"event": "task.status", "payload": payload(task_id="root", root_agent_id="root", status="running")},
+                  {"event": "message.user", "payload": payload(message_id="u")}]
+        if turn == "interrupt":
+            self.interrupt = True
+            return events
+        if isinstance(turn, str):
+            turn = {"text": turn}
+        self.seq += 1
+        mid, seq = f"m{self.seq}", self.seq
+        text = turn["text"] + "\n\n[usage] context_tokens=1000 response_tokens=10 source=provider"
+        events += turn.get("extra", []) + [
+            {"event": "delta.message_start", "payload": payload(message_id=mid, message_seq=seq)},
+            {"event": "delta.text_append", "payload": payload(message_id=mid, text=turn["text"][:3])},
+            {"event": "delta.message_done", "payload": payload(message_id=mid, message_seq=seq, transcript={
+                "messages": [{"role": "assistant", "content": [{"type": "text", "text": text}]}]})},
+            {"event": "task.status", "payload": payload(task_id="root", root_agent_id="root", status="completed")}]
+        if turn.get("late"):  # the final text after the end of the turn
+            events[-2], events[-1] = events[-1], events[-2]
+        return events
+
+    def request(self, verb, path, body=None):
+        sid = self._stream()
+        if path == "/chat/subscribe":
+            self.sub = sid
+            self._push(sid, [{"payload": {"subscribed": True}},
+                             {"event": "model_lock.updated", "payload": {"locked": False}}] + self.queued)
+            self.queued = []
+        elif path == "/chat/stream":
+            self._push(self.sub, self._turn(body))
+            self.streams[sid].status, self.streams[sid].done = 200, True
+            self.streams[sid].buf = b"{}"
+        return sid
+
+    def call(self, verb, path, body=None, timeout=60):
+        self.calls.append((path, body))
+        if path == "/model":
+            return {"selected_model": "auto/auto", "available_models": [{"id": "auto/auto"}]}
+        if path.startswith("/chat/history"):
+            return {"chat_events": self.history, "has_more": False}
+        if path == "/chat/stream":
+            self.queued = self._turn(body)
+            return {"session_id": body["session_id"]}
+        return {}
+
+    def reset(self, sid):
+        self.streams.pop(sid, None)
+
+    def pump(self, timeout=None):
+        if self.interrupt and timeout:
+            self.interrupt = False
+            raise KeyboardInterrupt
+        raise TimeoutError
+
+    lines = muse_gateway.Gateway.lines
+
+    def close(self):
+        pass
+
+
+class MuseChatTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        patches = [patch.object(sessions, "SESSION_DIR", self.root / '.claude-light'),
+                   patch.object(muse_chat, "TURN_TIMEOUT", 1),
+                   patch.object(muse_chat, "_heads", {}), patch.object(muse_chat, "_interrupted", {}),
+                   patch.object(muse_chat, "_reprime", set())]
+        for name in ("_gw", "_sub", "_model_ok"):
+            patches.append(patch.object(muse_chat, name, None))
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        self.stdout = contextlib.redirect_stdout(io.StringIO())
+        self.stdout.__enter__()
+        self.addCleanup(self.stdout.__exit__, None, None, None)
+
+    def connect(self, fake):
+        return patch.object(muse_gateway, "connect", return_value=(fake, "node"))
+
+    def restart(self):
+        """What a new claude-light process knows: nothing in memory."""
+        muse_chat._heads.clear()
+        muse_chat._gw = muse_chat._sub = None
+
+    def text(self, body):
+        return body["items"][0]["text"]
+
+    def session(self, text="go"):
+        session = sessions.Session.new()
+        session.provider, session.model = 'muse-chat', muse_chat.DEFAULT_MODEL
+        session.messages.append({"role": "user", "content": text})
+        return session
+
+    def turn(self, session, text=None, cache=None):
+        if text is not None:
+            session.messages.append({"role": "user", "content": text})
+        run_turn([{"type": "text", "text": muse_chat.IDENTITY}], session, cache or AutoCacheState('Muse'), muse_chat)
+
+    def test_tool_loop_in_a_new_side_chat(self):
+        fake = FakeMuse(['Let me look.\n<bash timeout="5">\nprintf ok\n</bash>', 'done'])
+        session = self.session()
+        cache = AutoCacheState('Muse')
+        with self.connect(fake):
+            self.turn(session, cache=cache)
+        first, second = fake.sent
+        self.assertTrue(self.text(first).startswith(muse_chat.PROTOCOL))
+        self.assertIn(muse_chat.IDENTITY, self.text(first))
+        self.assertTrue(self.text(first).endswith("\n\ngo"))
+        self.assertEqual(second["session_id"], first["session_id"])
+        self.assertEqual(self.text(second), '<result tool="bash" error="false">\nok\n</result>')
+        self.assertIn(("/session/rename", {"session_id": first["session_id"],
+                                           "title": f"claude-light: {Path.cwd().name}"}), fake.calls)
+        call = session.messages[1]["content"]
+        self.assertEqual([b["type"] for b in call], ["muse_ref", "text", "tool_use"])
+        self.assertEqual(call[1]["text"], "Let me look.")
+        self.assertEqual(call[2]["input"], {"command": "printf ok", "timeout": 5})
+        self.assertEqual(session.messages[-1]["content"][1], {"type": "text", "text": "done"})
+        self.assertEqual(cache.context, 1010)
+        self.assertIn("-- in 2,000 / out 20 |", self.stdout.__enter__().getvalue())
+
+    def test_resume_reuses_the_side_chat_and_a_moved_one_is_replayed(self):
+        fake = FakeMuse(['<bash>\nprintf ok\n</bash>', 'done', 'again', 'replayed'])
+        session = self.session()
+        with self.connect(fake):
+            self.turn(session)
+            chat = fake.sent[0]["session_id"]
+            self.restart()
+            self.turn(session, "more")
+            self.assertEqual((fake.sent[2]["session_id"], self.text(fake.sent[2])), (chat, "more"))
+            # The side chat went on without us (another branch, the web UI).
+            self.restart()
+            fake.history = [{"event_name": "message.user", "seq": 999, "payload": {}}]
+            self.turn(session, "and now")
+        replay = self.text(fake.sent[3])
+        self.assertNotEqual(fake.sent[3]["session_id"], chat)
+        self.assertTrue(replay.startswith(muse_chat.PROTOCOL))
+        self.assertIn("<user>\ngo\n</user>\n\n<assistant>\n<bash>\nprintf ok\n</bash>\n</assistant>", replay)
+        self.assertIn('<result tool="bash" error="false">\nok\n</result>', replay)
+        self.assertTrue(replay.endswith("<assistant>\nagain\n</assistant>\n\nNew messages:\n\nand now"))
+
+    def test_interrupted_turn_stays_in_the_side_chat(self):
+        fake = FakeMuse(['hi', 'interrupt', 'ok'])
+        session = self.session()
+        with self.connect(fake):
+            self.turn(session)
+            chat = fake.sent[0]["session_id"]
+            with self.assertRaises(KeyboardInterrupt):
+                self.turn(session, "long task")
+            self.assertIn(("/chat/cancel", {"session_id": chat}), fake.calls)
+            # The server has "long task" and part of a reply after "hi".
+            fake.history = [{"event_name": "message.user", "seq": 200, "payload": {}},
+                            {"event_name": "message.assistant", "seq": 201, "payload": {}}]
+            self.turn(session, "never mind")
+        self.assertEqual((fake.sent[2]["session_id"], self.text(fake.sent[2])), (chat, "never mind"))
+
+    def test_compaction_resends_the_protocol_and_images_are_attached(self):
+        image = self.root / 'x.png'
+        image.write_bytes(b'\x89PNG\r\n\x1a\nimage')
+        compacting = {"event": "agent.status", "payload": {"activity_code": "compacting"}}
+        fake = FakeMuse([{"text": f'<view_image path="{image}"/>', "extra": [compacting]}, 'red'])
+        session = self.session("look")
+        with self.connect(fake):
+            self.turn(session)
+        second = fake.sent[1]
+        self.assertTrue(self.text(second).startswith(muse_chat.PROTOCOL))
+        self.assertTrue(self.text(second).endswith(
+            f'<result tool="view_image" error="false">\n{image} (image/png, 13 bytes)\n(attached as image 1)\n</result>'))
+        self.assertEqual(second["items"][1], {"type": "image", "mime_type": "image/png", "filename": "image1.png",
+                                              "data_base64": base64.b64encode(image.read_bytes()).decode()})
+        self.assertNotIn(second["session_id"], muse_chat._reprime)
+
+    def test_final_text_after_the_end_of_the_turn(self):
+        fake = FakeMuse([{"text": "complete answer", "late": True}])
+        session = self.session()
+        with self.connect(fake):
+            self.turn(session)
+        self.assertEqual(session.messages[-1]["content"][1]["text"], "complete answer")
+        self.assertIn("-- in 1,000 / out 10 |", self.stdout.__enter__().getvalue())
+
+    def test_parse_and_clean(self):
+        raw = ('Checking.\n```\n<bash background="true" timeout="x">\nmake\n</bash>\n```\n'
+               '<view_image path="a b.png"></view_image> [[hatch_widget:w-1]]')
+        text, usage = muse_chat.clean(raw + "\n\n[usage] context_tokens=5 response_tokens=2 cost=unavailable")
+        self.assertEqual(usage["context_tokens"], "5")
+        blocks = muse_chat.parse(text, 7)
+        self.assertEqual(blocks, [
+            {"type": "text", "text": "Checking."},
+            {"type": "tool_use", "id": "muse-7-0", "name": "bash", "input": {"command": "make", "background": True}},
+            {"type": "tool_use", "id": "muse-7-1", "name": "view_image", "input": {"path": "a b.png"}}])
+        message = {"role": "assistant", "content": blocks}
+        self.assertEqual(muse_chat.assistant_text(message),
+                         'Checking.\n\n<bash background="true">\nmake\n</bash>\n\n<view_image path="a b.png"/>')
+
+    def test_cli_and_model_check(self):
+        fake = FakeMuse(['hello'])
+        with patch('sys.argv', ['claude-light', '--provider', 'muse-chat', 'hi']), self.connect(fake):
+            cli.main()
+        saved = sessions.Session.load()
+        self.assertEqual((saved.provider, saved.model), ('muse-chat', 'auto/auto'))
+        with self.connect(FakeMuse([])), self.assertRaises(ApiError) as error:
+            muse_chat.check_model("other")
+        self.assertEqual(error.exception.code, 404)

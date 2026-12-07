@@ -119,8 +119,9 @@ def run_turn(system, session, cache, provider):
         session.save()
     elapsed = time.monotonic() - start
     tot_in, tot_read, tot_write, tot_out = totals
-    say(f"-- in {tot_in:,} + cache read {tot_read:,}"
-        f" + cache write {tot_write:,} / out {tot_out:,} | {elapsed:.1f}s"
+    cached = (f" + cache read {tot_read:,} + cache write {tot_write:,}"
+              if getattr(provider, "REPORTS_CACHE", True) else "")
+    say(f"-- in {tot_in:,}{cached} / out {tot_out:,} | {elapsed:.1f}s"
         f" | session {session.id} --", META)
 
 

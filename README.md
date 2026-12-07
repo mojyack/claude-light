@@ -1,13 +1,14 @@
 # claude-light
 
-A minimal Claude / Codex / Antigravity coding agent using only the Python
-standard library. It runs its own agent loop directly against the Anthropic
-Messages API, OpenAI Responses API or Antigravity's Gemini API, without
+A minimal Claude / Codex / Antigravity / Muse coding agent using only the
+Python standard library (Muse also needs `cryptography` and `websockets`). It
+runs its own agent loop directly against the Anthropic Messages API, OpenAI
+Responses API, Antigravity's Gemini API or a muse.ai side chat, without
 launching Claude Code, Codex or agy for inference.
 
 - Two tools: `bash` (foreground or background) and `view_image`
 - Near-empty system prompt, no permission prompts, no CLAUDE.md/skills/plugins
-- Claude prompt caching with idle keep-alive; Codex / Antigravity automatic caching; background job output wakes the model as `[event]` messages
+- Claude prompt caching with idle keep-alive; Codex / Antigravity automatic caching; Muse server-side context; background job output wakes the model as `[event]` messages
 - Sessions saved to `./.claude-light/` and resumable, as a tree you can rewind and branch
 
 ## Usage
@@ -20,6 +21,7 @@ claude-light --provider codex "fix the failing test"  # Codex (default: gpt-6.1-
 claude-light --provider codex --model gpt-6.1-terra "..."
 claude-light --provider agy "fix the failing test"    # Antigravity (default: gemini-4-hydrogen-medium)
 claude-light --provider agy --model gemini-4-hydrogen-high "..."
+claude-light --provider muse-chat "fix the failing test"  # Muse, in a muse.ai side chat
 claude-light --cache-ttl 5m           # prompt cache lifetime: 1h (default) / 5m / off
 claude-light --append-system-prompt "Answer in Japanese."   # extra system prompt
 claude-light -c                       # resume the latest session in this directory
@@ -28,8 +30,25 @@ claude-light -r 20261207-013000       # resume a specific session
 
 The provider and model are saved with each session; `-c` / `-r` reuse them.
 Older sessions load as Claude sessions. Start a new session to change provider.
-`--cache-ttl` and `/keepalive` apply to Claude; Codex and Antigravity manage
-caching automatically and send no idle keep-alive requests.
+`--cache-ttl` and `/keepalive` apply to Claude; Codex, Antigravity and Muse
+manage caching automatically and send no idle keep-alive requests.
+
+Muse (`muse-chat`) is not a completion API but Meta's Muse agent, which keeps
+each conversation on its server, so it works differently:
+
+- Each claude-light session talks to a side chat (named `claude-light: <dir>`).
+  Requests send only what the side chat has not seen; Muse adds its own system
+  prompt, tools and memory (about 70k tokens), caches and compacts the history.
+  claude-light's system prompt and tool protocol go in the first message (and
+  again after Muse compacts).
+- Muse cannot call client tools, so it writes `<bash>` / `<view_image>` tags
+  and gets `<result>` tags back. Its own tools run on its VM, not here.
+- Turns cannot be taken back on the server: after `/goto` (or resuming a
+  branch the side chat has moved past) the conversation is replayed into a
+  new side chat. Ctrl-C cancels Muse's reply and stays in the same side chat.
+- The meter's `in` adds up Muse's `[usage]` context tokens of every model
+  call (Muse's own tool steps too); Muse reports no cache figures.
+- The model is Muse's own setting (`auto/auto`); `--model` must match it.
 
 Antigravity models take the ids `agy models` lists: a model and its thinking
 level (`-low`, `-medium`, `-high`). An unknown id lists the available ones.
@@ -75,6 +94,12 @@ in first. Refreshed tokens are written back (agy keeps working with them).
 Requests go to the Cloud Code Assist endpoint agy uses, on the account's
 Antigravity quota.
 
+For Muse, log in once with `tools/login-muse.py [EMAIL|PHONE]`: it has a
+one-time code sent to you, asks for it and saves the session cookies to
+`$XDG_CONFIG_HOME/claude-light/muse.json` (default `~/.config/`, mode 0600),
+where the gateway tokens are cached too. Muse needs the `cryptography` and
+`websockets` packages (the other providers do not).
+
 The executable imports the sibling `claude_light/` package. Keep them together;
 symlinking the executable onto `PATH` still works.
 
@@ -92,6 +117,9 @@ symlinking the executable onto `PATH` still works.
 - `claude_light/providers/codex_auth.py`: Codex credentials and OAuth refresh
 - `claude_light/providers/agy.py`: Antigravity (Gemini) streaming and history translation
 - `claude_light/providers/agy_auth.py`: agy credentials and Google OAuth refresh
+- `claude_light/providers/muse_chat.py`: Muse side chats, tool tag protocol and sync
+- `claude_light/providers/muse_gateway.py`: muse.ai login state and Noise gateway
+- `tools/login-muse.py`: muse.ai OTP login for the muse-chat provider
 
 Run offline integration tests (no credentials or network needed):
 

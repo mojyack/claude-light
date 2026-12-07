@@ -5,14 +5,14 @@ import sys
 from .agent import run_turn, show_history
 from .cache import CacheState, AutoCacheState
 from .messages import add_input, repair
-from .providers import agy, anthropic, codex
+from .providers import agy, anthropic, codex, muse_chat
 from .providers.base import ApiError
 from .sessions import Session, turn_tree
 from .terminal import LineReader, PENDING, PROMPT, META, ERROR, say, color_event
 from .tools import JOBS, poll_jobs
 
-PROVIDERS = {"claude": anthropic, "codex": codex, "agy": agy}
-AUTO_CACHE_LABELS = {"codex": "Codex", "agy": "Antigravity"}
+PROVIDERS = {"claude": anthropic, "codex": codex, "agy": agy, "muse-chat": muse_chat}
+AUTO_CACHE_LABELS = {"codex": "Codex", "agy": "Antigravity", "muse-chat": "Muse"}
 
 SLASH_HELP = """\
 /keepalive [on|off]  keep Claude prompt cache warm while idle (default on)
@@ -116,9 +116,9 @@ def wait_idle(lr, cache):
 
 
 def main():
-    ap = argparse.ArgumentParser(prog="claude-light", description="Ultra-light Claude / Codex / Antigravity coding CLI")
+    ap = argparse.ArgumentParser(prog="claude-light", description="Ultra-light Claude / Codex / Antigravity / Muse coding CLI")
     ap.add_argument("prompt", nargs="?", help="one-shot task; omit for interactive mode")
-    ap.add_argument("--provider", choices=["claude", "codex", "agy"], help="backend: claude, codex or agy (Antigravity) (default: claude, or resumed session provider)")
+    ap.add_argument("--provider", choices=list(PROVIDERS), help="backend: claude, codex, agy (Antigravity) or muse-chat (muse.ai side chats) (default: claude, or resumed session provider)")
     ap.add_argument("--model", help="model id (default: provider default, or resumed session model)")
     ap.add_argument("--cache-ttl", choices=["1h", "5m", "off"], default="1h",
                     help="Claude prompt cache lifetime (default: 1h; off disables caching)")
