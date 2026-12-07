@@ -9,7 +9,7 @@ launching Claude Code, Codex or agy for inference.
 - Two tools: `bash` (foreground or background) and `view_image`
 - Near-empty system prompt, no permission prompts, no CLAUDE.md/skills/plugins
 - Claude prompt caching with idle keep-alive; Codex / Antigravity automatic caching; Muse server-side context; background job output wakes the model as `[event]` messages
-- Sessions saved to `./.claude-light/` and resumable, as a tree you can rewind and branch
+- Sessions saved outside the project and resumable, as a tree you can rewind and branch
 
 ## Usage
 
@@ -30,8 +30,13 @@ claude-light -c                       # resume the latest session in this direct
 claude-light -r 20261207-013000       # resume a specific session
 ```
 
-The provider and model are saved with each session; `-c` / `-r` reuse them.
-Older sessions load as Claude sessions. Start a new session to change provider.
+Sessions are saved per working directory under
+`$XDG_STATE_HOME/claude-light/sessions/<percent-encoded cwd>/` (default
+`~/.local/state/`), not in the project: the model would otherwise find its
+own transcripts there, and reading one back can make the API refuse to
+answer. The provider and model are saved with each session; `-c` / `-r`
+reuse them. Older sessions load as Claude sessions. Start a new session to
+change provider.
 `--cache-ttl` and `/keepalive` apply to Claude; Codex, Antigravity and Muse
 manage caching automatically and send no idle keep-alive requests.
 

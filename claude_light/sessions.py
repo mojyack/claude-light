@@ -4,14 +4,24 @@ import os
 import shutil
 import time
 import unicodedata
+import urllib.parse
 from pathlib import Path
 from .messages import as_blocks, repair
 from .terminal import c, ERROR, ERR_COLOR, META, PROMPT, USER, color_event
 
-SESSION_DIR = Path.cwd() / ".claude-light"
+# Sessions are kept outside the project, one directory per working
+# directory (its path percent-encoded), so the model never comes across
+# its own transcripts in the files it works on: reading one back into
+# the conversation can make the API refuse to answer.
+def session_dir(cwd):
+    state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state")
+    return state / "claude-light" / "sessions" / urllib.parse.quote(str(cwd), safe="")
+
+
+SESSION_DIR = session_dir(Path.cwd())
 
 class Session:
-    """Conversation tree persisted to $PWD/.claude-light/<id>.json.
+    """Conversation tree persisted to SESSION_DIR/<id>.json.
 
     Every message is a node {"parent": id, "message": ...} (id = index in
     `nodes`, never reused); `head` is the current position. `messages` is
@@ -45,7 +55,7 @@ class Session:
         if name is None:
             files = sorted(SESSION_DIR.glob("*.json"))
             if not files:
-                raise SystemExit(c(ERROR, f"no saved sessions in {SESSION_DIR}", ERR_COLOR))
+                raise SystemExit(c(ERROR, f"no saved sessions for {Path.cwd()}", ERR_COLOR))
             path = files[-1]
         else:
             path = Path(name)
@@ -89,10 +99,7 @@ class Session:
         self.sync()
         if not self.nodes:
             return
-        if not SESSION_DIR.exists():
-            SESSION_DIR.mkdir()
-            # Keep transcripts out of the project's git repository.
-            (SESSION_DIR / ".gitignore").write_text("*\n")
+        SESSION_DIR.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(json.dumps({
             "version": 3,

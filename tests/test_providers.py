@@ -117,6 +117,12 @@ class AgentIntegration(unittest.TestCase):
         self.assertTrue(cache.cached)
         self.assertNotIn('cache_control', session.messages[0])
 
+    def test_session_dir_is_outside_the_working_directory(self):
+        with patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / 'state')}):
+            d = sessions.session_dir(Path('/work/my project'))
+        self.assertEqual(d, self.root / 'state/claude-light/sessions/%2Fwork%2Fmy%20project')
+        self.assertNotEqual(sessions.session_dir(Path('/a-b')), sessions.session_dir(Path('/a/b')))
+
     def test_cli_selects_provider_and_resumes_it(self):
         args = ['claude-light', '--provider', 'codex', '--model', 'gpt-6.1-terra-high', 'hello']
         with patch('sys.argv', args), patch.object(codex, 'authenticate'), patch.object(codex, 'post', return_value=response([text_item('hello')])):

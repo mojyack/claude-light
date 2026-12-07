@@ -128,7 +128,7 @@ def main():
                     help="text appended to the system prompt (not saved with the session)")
     g = ap.add_mutually_exclusive_group()
     g.add_argument("-c", "--continue", dest="cont", action="store_true",
-                   help="resume the most recent session in ./.claude-light/")
+                   help="resume the most recent session of this directory")
     g.add_argument("-r", "--resume", metavar="SESSION",
                    help="resume a specific session (id or path)")
     args = ap.parse_args()
