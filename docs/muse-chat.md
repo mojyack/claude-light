@@ -30,7 +30,7 @@ undocumented and may change.
 | `GET /chat/history?session_id=&limit=&after_seq=&before_seq=` | Transcript events (`message.user` / `message.assistant`, `seq`, `payload.metadata`). `limit` alone gives the newest ones. |
 | `POST /chat/cancel {session_id}` | Stop the running turn (the reply is kept with status `interrupted`). |
 | `POST /session/rename {session_id,title}` | Rename. Muse auto-titles after the first turn and overwrites earlier renames. |
-| `POST /session/delete {session_id}` | Delete a side chat. |
+| `POST /session/delete {session_id, method: "/api/session/delete"}` | Delete a side chat (answers `deleted: true`, `session_id`, `root_agent_id`). The body must repeat the route as `method`: without it the answer is 400 "`method` must be `/api/session/delete`"; `DELETE /session/delete` is 403 ("matched route missing from endpoint ACL"). `/session/rename` needs no such field. |
 | `GET /model`, `POST /model` | Account-wide model setting. Only `auto/auto` ("Muse Spark" in turn metadata), `context_window_tokens: 350000`. |
 | `GET /config` | `llm.reasoning.{root_agent,subagent}.effort` (`high`). |
 
