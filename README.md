@@ -34,6 +34,11 @@ claude-light -c                       # resume the latest session in this direct
 claude-light -r 20261207-013000       # resume a specific session
 ```
 
+Every option has a one-letter form: `-p` `--provider`, `-m` `--model`,
+`-l` `--models`, `-t` `--cache-ttl`, `-a` `--append-system-prompt`,
+`-s` `--sandbox`, `-w` `--allow-write`, `-c` `--continue`, `-r` `--resume`
+(e.g. `claude-light -p codex -m gpt-6.1-terra-high -w . "..."`).
+
 Sessions are saved per working directory under
 `$XDG_STATE_HOME/claude-light/sessions/<percent-encoded cwd>/` (default
 `~/.local/state/`), not in the project: the model would otherwise find its

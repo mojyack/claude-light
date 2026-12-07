@@ -121,17 +121,17 @@ def wait_idle(lr, cache):
 def main():
     ap = argparse.ArgumentParser(prog="claude-light", description="Ultra-light Claude / Codex / Antigravity / Muse coding CLI")
     ap.add_argument("prompt", nargs="?", help="one-shot task; omit for interactive mode")
-    ap.add_argument("--provider", choices=list(PROVIDERS), help="backend: claude, codex, agy (Antigravity) or muse-chat (muse.ai side chats) (default: claude, or resumed session provider)")
-    ap.add_argument("--model", help="model+effort id, as listed by --models (default: provider default, or resumed session model)")
-    ap.add_argument("--models", action="store_true",
+    ap.add_argument("-p", "--provider", choices=list(PROVIDERS), help="backend: claude, codex, agy (Antigravity) or muse-chat (muse.ai side chats) (default: claude, or resumed session provider)")
+    ap.add_argument("-m", "--model", help="model+effort id, as listed by --models (default: provider default, or resumed session model)")
+    ap.add_argument("-l", "--models", action="store_true",
                     help="list the provider's model+effort ids and exit")
-    ap.add_argument("--cache-ttl", choices=["1h", "5m", "off"], default="1h",
+    ap.add_argument("-t", "--cache-ttl", choices=["1h", "5m", "off"], default="1h",
                     help="Claude prompt cache lifetime (default: 1h; off disables caching)")
-    ap.add_argument("--append-system-prompt", metavar="TEXT",
+    ap.add_argument("-a", "--append-system-prompt", metavar="TEXT",
                     help="text appended to the system prompt (not saved with the session)")
-    ap.add_argument("--sandbox", action="store_true",
+    ap.add_argument("-s", "--sandbox", action="store_true",
                     help="run the model's commands with a read-only filesystem (Linux Landlock); open paths with --allow-write")
-    ap.add_argument("--allow-write", action="append", default=[], metavar="PATH",
+    ap.add_argument("-w", "--allow-write", action="append", default=[], metavar="PATH",
                     help="let sandboxed commands write under PATH (a directory, or a single file such as /dev/null); repeatable; implies --sandbox")
     g = ap.add_mutually_exclusive_group()
     g.add_argument("-c", "--continue", dest="cont", action="store_true",
