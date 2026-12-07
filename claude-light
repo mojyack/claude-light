@@ -142,6 +142,9 @@ class LineReader:
     and put back with the partially typed text intact, so events can be
     printed (and turns run) while the user is typing. Falls back to plain
     line reads when stdin is not a terminal or readline is unavailable.
+
+    Ctrl-G opens the typed text in $VISUAL/$EDITOR and puts the saved
+    result (possibly several lines) back at the prompt.
     """
 
     def __init__(self):
@@ -149,6 +152,7 @@ class LineReader:
         self.prompt = None
         self.active = False
         self.lines = []
+        self.edit_requested = False
         if not sys.stdin.isatty() or "readline" not in sys.modules:
             return
         try:
@@ -157,6 +161,9 @@ class LineReader:
             libc.free.argtypes = [ctypes.c_void_p]
             handler_t = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
             rl.rl_callback_handler_install.argtypes = [ctypes.c_char_p, handler_t]
+            command_t = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int, ctypes.c_int)
+            rl.rl_bind_key.argtypes = [ctypes.c_int, command_t]
+            rl.rl_ding.restype = ctypes.c_int
             # Let Ctrl-C reach Python (KeyboardInterrupt out of poll())
             # instead of readline's own handler.
             ctypes.c_int.in_dll(rl, "rl_catch_signals").value = 0
@@ -172,13 +179,25 @@ class LineReader:
             rl.rl_callback_handler_remove()
             self.active = False
 
-        self._on_line = handler_t(on_line)  # keep a reference
+        def on_ctrl_g(count, key):
+            # Only flag it: the editor runs from feed(), once readline
+            # has returned and the terminal can be handed over.
+            if self.active:
+                self.edit_requested = True
+            else:
+                rl.rl_ding()  # e.g. input() in ask()
+            return 0
+
+        self._on_line = handler_t(on_line)  # keep references
+        self._on_ctrl_g = command_t(on_ctrl_g)
+        rl.rl_bind_key(ord("G") & 0x1f, self._on_ctrl_g)
         self.rl = rl
         atexit.register(self.hide)
 
     def show(self, prompt, kind, text=""):
         """Display the prompt (with `text` already typed)."""
         self.prompt = (prompt, kind)
+        self.edit_requested = False
         if self.rl is None:
             sys.stdout.write(c(kind, prompt))
             sys.stdout.flush()
@@ -200,6 +219,10 @@ class LineReader:
             sys.stdout.flush()
             return ""
         text = readline.get_line_buffer()
+        # Erases every screen line of the prompt (the text can span
+        # several, wrapped or edited in with Ctrl-G) and leaves the
+        # cursor at the start of the first.
+        self.rl.rl_clear_visible_line()
         self.rl.rl_callback_handler_remove()
         sys.stdout.write("\r\033[0m\033[K")
         sys.stdout.flush()
@@ -216,6 +239,8 @@ class LineReader:
             self.active = False
             return line.rstrip("\n") if line else None
         self.rl.rl_callback_read_char()
+        if self.edit_requested and not self.lines:
+            self.edit()
         if not self.lines:
             return PENDING
         line = self.lines.pop(0)
@@ -227,6 +252,39 @@ class LineReader:
             readline.add_history(line)
         sys.stdout.flush()
         return line
+
+    def edit(self):
+        """Edit the typed text in $VISUAL/$EDITOR (Ctrl-G) and put the
+        result back at the prompt (unchanged if the editor failed)."""
+        self.edit_requested = False
+        typed = self.hide()  # also gives the terminal back to cooked mode
+        editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or "vi"
+        fd, path = tempfile.mkstemp(prefix="claude-light-", suffix=".md")
+        try:
+            with os.fdopen(fd, "w") as f:
+                f.write(typed)
+            # Ctrl-C belongs to the editor; keep Python from dying on it
+            # but give the editor the default disposition back.
+            old = signal.signal(signal.SIGINT, signal.SIG_IGN)
+            try:
+                rc = subprocess.call(
+                    ["sh", "-c", editor + ' "$1"', "sh", path],
+                    preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
+            finally:
+                signal.signal(signal.SIGINT, old)
+            with open(path, encoding="utf-8", errors="replace") as f:
+                text = f.read().rstrip()
+        except OSError as e:
+            rc, text = None, ""
+            say(f"[editor: {e}]", ERROR)
+        finally:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+        if rc:
+            say(f"[editor exited with {rc}]", ERROR)
+        self.reshow(text if rc == 0 else typed)
 
 
 # Same lookup as Claude Code: $CLAUDE_CONFIG_DIR if set, else ~/.claude.
@@ -967,6 +1025,7 @@ SLASH_HELP = """\
 /keepalive [on|off]  keep the prompt cache warm while idle (default on)
 /status              show cache, keep-alive, context and job status
 /help                this help
+Ctrl-G               edit the prompt in $VISUAL/$EDITOR
 Anything else is sent to Claude."""
 
 

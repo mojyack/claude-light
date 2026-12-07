@@ -21,7 +21,9 @@ claude-light -c                       # resume the latest session in this direct
 claude-light -r 20261207-013000       # resume a specific session
 ```
 
-At the prompt: `/keepalive [on|off]`, `/status`, `/help`. Ctrl-C while a
+At the prompt: `/keepalive [on|off]`, `/status`, `/help`. Ctrl-G opens
+the typed text in `$VISUAL`/`$EDITOR` (default `vi`) and puts what you
+save back at the prompt (multi-line is fine); Enter sends it. Ctrl-C while a
 command runs lets you kill it (`k`), move it to the background (`b`) or
 keep waiting (`c`).
 
