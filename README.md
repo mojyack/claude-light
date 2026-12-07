@@ -11,6 +11,7 @@ launching Claude Code, Codex or agy for inference.
   no permission prompts, no CLAUDE.md/skills/plugins
 - Claude prompt caching with idle keep-alive; Codex / Antigravity automatic caching; Muse server-side context; background job output wakes the model as `[event]` messages
 - Sessions saved outside the project and resumable, as a tree you can rewind and branch
+- Optional sandbox (Linux Landlock) that keeps commands from writing outside the paths you allow
 
 ## Usage
 
@@ -27,6 +28,8 @@ claude-light --provider agy --model gemini-4-hydrogen-high "..."
 claude-light --provider muse-chat "fix the failing test"  # Muse, in a muse.ai side chat
 claude-light --cache-ttl 5m           # prompt cache lifetime: 1h (default) / 5m / off
 claude-light --append-system-prompt "Answer in Japanese."   # extra system prompt
+claude-light --sandbox                # commands cannot write anywhere
+claude-light --allow-write . --allow-write /tmp --allow-write /dev/null   # ...except here
 claude-light -c                       # resume the latest session in this directory
 claude-light -r 20261207-013000       # resume a specific session
 ```
@@ -40,6 +43,20 @@ reuse them. Older sessions load as Claude sessions. Start a new session to
 change provider.
 `--cache-ttl` and `/keepalive` apply to Claude; Codex, Antigravity and Muse
 manage caching automatically and send no idle keep-alive requests.
+
+`--sandbox` runs the model's commands (background jobs and everything they
+start included) with the whole filesystem read-only: no writing,
+truncating, creating, deleting, renaming or linking. Each `--allow-write
+PATH` (repeatable, implies `--sandbox`) opens a directory and everything
+under it, or a single file such as `/dev/null`; nothing is open by default,
+not even the working directory, `/tmp` or `/dev/null`. Paths must exist;
+relative ones are taken from the working directory. The system prompt tells
+the model what it may write to. Reading, the network and claude-light itself
+(sessions, command logs) are not restricted. It uses Landlock (Linux 6.2+,
+no root needed) and fails to start without it. It is a guard against
+accidents, not a security boundary: a command can still ask a process
+outside the sandbox (a `systemd --user` unit, a docker socket) to write for
+it, and inside an allowed directory anything can still be deleted.
 
 A reply the API refuses (`refusal`, or a provider's safety filter) or cuts
 off (`max_tokens`, context window) ends the turn with a `[stopped]`
@@ -134,6 +151,7 @@ symlinking the executable onto `PATH` still works.
 - `claude_light/agent.py`: shared agent loop and tool dispatch
 - `claude_light/terminal.py`: terminal rendering and readline editing
 - `claude_light/tools.py`: shell jobs and image tool
+- `claude_light/sandbox.py`: Landlock sandbox for commands (`--sandbox`)
 - `claude_light/messages.py`, `sessions.py`: conversation blocks and session trees
 - `claude_light/cache.py`: cache tracking and status
 - `claude_light/providers/anthropic.py`: Claude authentication and Messages API

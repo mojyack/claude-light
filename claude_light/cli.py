@@ -10,6 +10,8 @@ from .providers import agy, anthropic, codex, muse_chat
 from .providers.base import ApiError
 from .sessions import Session, turn_tree
 from .terminal import LineReader, PENDING, PROMPT, META, ERROR, say, color_event
+from .sandbox import Sandbox
+from . import tools
 from .tools import JOBS, poll_jobs
 
 PROVIDERS = {"claude": anthropic, "codex": codex, "agy": agy, "muse-chat": muse_chat}
@@ -127,6 +129,10 @@ def main():
                     help="Claude prompt cache lifetime (default: 1h; off disables caching)")
     ap.add_argument("--append-system-prompt", metavar="TEXT",
                     help="text appended to the system prompt (not saved with the session)")
+    ap.add_argument("--sandbox", action="store_true",
+                    help="run the model's commands with a read-only filesystem (Linux Landlock); open paths with --allow-write")
+    ap.add_argument("--allow-write", action="append", default=[], metavar="PATH",
+                    help="let sandboxed commands write under PATH (a directory, or a single file such as /dev/null); repeatable; implies --sandbox")
     g = ap.add_mutually_exclusive_group()
     g.add_argument("-c", "--continue", dest="cont", action="store_true",
                    help="resume the most recent session of this directory")
@@ -139,6 +145,13 @@ def main():
             return provider.model_ids()
         except (OSError, ValueError, KeyError, ApiError) as e:
             ap.error(str(e))
+
+    sandbox = None
+    if args.sandbox or args.allow_write:
+        try:
+            sandbox = Sandbox(args.allow_write)
+        except OSError as e:
+            ap.error(f"sandbox: {e}")
 
     if args.models and not (args.cont or args.resume):
         for model_id in models_or_error(PROVIDERS[args.provider or "claude"]):
@@ -172,6 +185,11 @@ def main():
     # the files it was asked about.
     system = [{"type": "text", "text": provider.IDENTITY},
               {"type": "text", "text": f"Working directory: {os.getcwd()}"}]
+    if sandbox:
+        tools.SANDBOX = sandbox
+        system.append({"type": "text", "text": sandbox.describe()})
+        say("[sandbox: commands can write to "
+            + (", ".join(sandbox.paths) if sandbox.paths else "nothing") + "]", META)
     extra = (args.append_system_prompt or "").strip()
     if extra:  # the API rejects empty text blocks
         system.append({"type": "text", "text": extra})

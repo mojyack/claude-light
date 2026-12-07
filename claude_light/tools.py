@@ -104,6 +104,10 @@ _last_wake = -EVENT_MIN_INTERVAL
 _log_dir = None  # per-process directory for command output, under $TMPDIR or /tmp
 
 
+# The sandbox.Sandbox the model's commands run in (--sandbox), or None.
+SANDBOX = None
+
+
 def new_log():
     global _log_dir
     if _log_dir is None:
@@ -112,14 +116,17 @@ def new_log():
 
 
 def start_command(command):
-    """Start a command detached from the terminal; returns (proc, log).
-    The log is deleted once the output has been read (foreground) or the
-    job has exited and its last output been reported (background)."""
+    """Start a command detached from the terminal (in SANDBOX if set);
+    returns (proc, log). The log is deleted once the output has been read
+    (foreground) or the job has exited and its last output been reported
+    (background). The log and /dev/null are opened here, outside the
+    sandbox, so they work whatever it allows."""
     log = new_log()
     with open(log, "wb") as f:
         p = subprocess.Popen(
             ["bash", "-c", command], stdin=subprocess.DEVNULL,
             stdout=f, stderr=subprocess.STDOUT, start_new_session=True,
+            preexec_fn=SANDBOX.enter if SANDBOX else None,
         )
     return p, log
 
