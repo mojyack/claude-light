@@ -12,7 +12,7 @@ import urllib.request
 import uuid
 
 from .agy_auth import access_token
-from .base import ApiError
+from .base import ApiError, combined, split_effort
 from ..messages import as_blocks, merge_roles
 from ..terminal import Activity, META
 from ..tools import BASH_TOOL, VIEW_IMAGE_TOOL
@@ -23,6 +23,7 @@ IDENTITY = "You are a coding agent."
 API = "https://daily-cloudcode-pa.googleapis.com/v1internal:"
 USER_AGENT = "antigravity"  # the endpoint answers 403 to other user agents
 LEVELS = ("minimal", "low", "medium", "high", "xhigh")
+EFFORTS = LEVELS
 LOCAL_ID = "agy-local-"  # prefix of ids made up for calls that came without one
 RETRY_WAIT = 5  # seconds before retrying a 503 (no capacity) once
 
@@ -71,27 +72,52 @@ def authenticate():
     return project()
 
 
-def resolve(model):
-    """`agy models` id -> (API model, thinking level or None).
-
-    agy names models by their thinking level (gemini-4-hydrogen-medium);
-    the API knows the base under its own id (gemini-4-hydrogen-sonar,
-    gemini-3.8-flash-tiered). An API id works too, at the model's default level.
-    """
+def available():
+    """The API models of the account, fetched once."""
     global _models
     if _models is None:
         _models = request("fetchAvailableModels", {"project": project()}).get("models") or {}
-    if model in _models:
-        return model, None
-    base, _, level = model.rpartition("-")
-    if level not in LEVELS:
-        base, level = model, None
-    candidates = sorted(k for k in _models if k == base or k.startswith(base + "-"))
-    candidates = [k for k in candidates if not k.endswith("-disabled")]
+    return _models
+
+
+def bases():
+    """User-facing model names, disabled models excluded. An API id with
+    a displayName is one (gemini-2.5-flash); one without is an internal
+    variant, named by the id minus its variant suffix
+    (gemini-4-hydrogen-sonar -> gemini-4-hydrogen)."""
+    names = set()
+    for api_id, info in available().items():
+        if not isinstance(info, dict):
+            info = {}
+        if api_id.endswith("-disabled") or info.get("disabled"):
+            continue
+        if not info.get("supportsThinking"):
+            continue  # no effort to set: tab completion, image models, ...
+        if info.get("displayName"):
+            names.add(api_id)
+        else:
+            names.add(api_id.rpartition("-")[0] or api_id)
+    return sorted(names)
+
+
+def model_ids():
+    return combined(bases(), LEVELS)
+
+
+def resolve(model):
+    """model+effort id -> (API model, thinking level).
+
+    Only model+effort ids work (gemini-4-hydrogen-medium); a bare model
+    or API id (gemini-4-hydrogen, gemini-4-hydrogen-sonar) does not.
+    """
+    base, level = split_effort(model, LEVELS)
+    candidates = []
+    if base is not None:
+        candidates = [k for k in sorted(available())
+                      if (k == base or k.startswith(base + "-"))
+                      and not k.endswith("-disabled")]
     if not candidates:
-        names = ", ".join(sorted(k for k in _models if not k.endswith("-disabled")))
-        raise ApiError(404, f"unknown model {model}; available: {names}"
-                            " (add -low/-medium/-high for a thinking level)")
+        raise ApiError(404, f"unknown model {model}; available: {', '.join(model_ids())}")
     return candidates[0], level
 
 

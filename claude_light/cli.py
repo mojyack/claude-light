@@ -119,7 +119,9 @@ def main():
     ap = argparse.ArgumentParser(prog="claude-light", description="Ultra-light Claude / Codex / Antigravity / Muse coding CLI")
     ap.add_argument("prompt", nargs="?", help="one-shot task; omit for interactive mode")
     ap.add_argument("--provider", choices=list(PROVIDERS), help="backend: claude, codex, agy (Antigravity) or muse-chat (muse.ai side chats) (default: claude, or resumed session provider)")
-    ap.add_argument("--model", help="model id (default: provider default, or resumed session model)")
+    ap.add_argument("--model", help="model+effort id, as listed by --models (default: provider default, or resumed session model)")
+    ap.add_argument("--models", action="store_true",
+                    help="list the provider's model+effort ids and exit")
     ap.add_argument("--cache-ttl", choices=["1h", "5m", "off"], default="1h",
                     help="Claude prompt cache lifetime (default: 1h; off disables caching)")
     ap.add_argument("--append-system-prompt", metavar="TEXT",
@@ -131,6 +133,17 @@ def main():
                    help="resume a specific session (id or path)")
     args = ap.parse_args()
 
+    def models_or_error(provider):
+        try:
+            return provider.model_ids()
+        except (OSError, ValueError, KeyError, ApiError) as e:
+            ap.error(str(e))
+
+    if args.models and not (args.cont or args.resume):
+        for model_id in models_or_error(PROVIDERS[args.provider or "claude"]):
+            print(model_id)
+        return
+
     if args.cont or args.resume:
         session = Session.load(args.resume)
         show_history(session.messages)
@@ -141,12 +154,17 @@ def main():
         ap.error("cannot change provider when resuming a session; start a new session")
     session.provider = args.provider or session.provider
     provider = PROVIDERS[session.provider]
+    if args.models:  # of the resumed session's provider
+        for model_id in models_or_error(provider):
+            print(model_id)
+        return
     session.model = args.model or session.model or provider.DEFAULT_MODEL
     cache = CacheState(None if args.cache_ttl == "off" else args.cache_ttl) \
         if provider is anthropic else AutoCacheState(AUTO_CACHE_LABELS[session.provider])
 
     try:
         provider.authenticate()  # fail early if not logged in
+        provider.resolve(session.model)  # and if the model+effort id is unknown
     except (OSError, ValueError, KeyError, ApiError) as e:
         ap.error(str(e))
     system = [{"type": "text", "text": provider.IDENTITY}]

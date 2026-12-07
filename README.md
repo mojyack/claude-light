@@ -16,9 +16,11 @@ launching Claude Code, Codex or agy for inference.
 ```sh
 claude-light                          # interactive REPL (Ctrl-D to exit)
 claude-light "fix the failing test"   # one-shot
-claude-light --model claude-sonnet-5-5 "..."   # pick a model (default: claude-opus-5-5)
-claude-light --provider codex "fix the failing test"  # Codex (default: gpt-6.1-sol)
-claude-light --provider codex --model gpt-6.1-terra "..."
+claude-light --model claude-sonnet-5-5-high "..."   # pick a model+effort (default: claude-opus-5-5-high)
+claude-light --provider codex "fix the failing test"  # Codex (default: gpt-6.1-sol-medium)
+claude-light --provider codex --model gpt-6.1-terra-high "..."
+claude-light --models                         # list the provider's model+effort ids and exit
+claude-light --provider codex --models        # same, for Codex
 claude-light --provider agy "fix the failing test"    # Antigravity (default: gemini-4-hydrogen-medium)
 claude-light --provider agy --model gemini-4-hydrogen-high "..."
 claude-light --provider muse-chat "fix the failing test"  # Muse, in a muse.ai side chat
@@ -48,10 +50,20 @@ each conversation on its server, so it works differently:
   new side chat. Ctrl-C cancels Muse's reply and stays in the same side chat.
 - The meter's `in` adds up Muse's `[usage]` context tokens of every model
   call (Muse's own tool steps too); Muse reports no cache figures.
-- The model is Muse's own setting (`auto/auto`); `--model` must match it.
+- The model is Muse's own setting (`auto/auto`), whose effort Muse fixes
+  at high, so its only model id is `auto/auto-high`; `--model` must match it.
 
-Antigravity models take the ids `agy models` lists: a model and its thinking
-level (`-low`, `-medium`, `-high`). An unknown id lists the available ones.
+Every provider names its models the Antigravity way: a model and its effort
+as one id (`<model>-<effort>`, e.g. `gpt-6.1-sol-medium`,
+`gemini-4-hydrogen-high`). `--models` lists the ids of a provider;
+`--model` accepts only those ids, and a bare model name is rejected with
+the available list. The effort goes to the API as `output_config.effort`
+(Claude, with adaptive thinking), `reasoning.effort` (Codex) or
+`generationConfig.thinkingConfig.thinkingLevel` (Antigravity). Claude takes
+`low` / `medium` / `high` / `xhigh` / `max`, Codex `low` / `medium` /
+`high` / `xhigh`, Antigravity `minimal` / `low` / `medium` / `high` /
+`xhigh` on the models its API lists for the account. Muse's effort is set
+by Muse itself (high), so muse-chat has the single id `auto/auto-high`.
 
 At the prompt: `/keepalive [on|off]`, `/status`, `/tree`, `/goto N`, `/help`.
 `/tree` shows the turns of the session (every branch) numbered, `[0]`

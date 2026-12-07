@@ -5,13 +5,24 @@ import time
 import urllib.request
 import urllib.error
 from pathlib import Path
-from .base import ApiError
+from .base import ApiError, combined, resolve as _resolve
 from ..cache import with_cache_markers
 from ..messages import merge_roles, usage_counts
 from ..tools import BASH_TOOL, VIEW_IMAGE_TOOL
 from ..terminal import Activity, META, ERROR, say
 
-DEFAULT_MODEL = "claude-opus-5-5"
+MODELS = ("claude-opus-5-5", "claude-sonnet-5-5")
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
+DEFAULT_MODEL = "claude-opus-5-5-high"
+
+
+def model_ids():
+    return combined(MODELS, EFFORTS)
+
+
+def resolve(model):
+    """model+effort id -> (api model, effort)."""
+    return _resolve(model, MODELS, EFFORTS)
 
 # Same lookup as Claude Code: $CLAUDE_CONFIG_DIR if set, else ~/.claude.
 CONFIG_DIR = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude").expanduser()
@@ -75,10 +86,13 @@ def post(body):
 
 
 def call_api(model, system, messages, cache):
+    model, effort = resolve(model)
     system, messages = with_cache_markers(system, merge_roles(messages), cache.ttl)
     body = {
         "model": model,
         "max_tokens": 16384,
+        "thinking": {"type": "adaptive"},
+        "output_config": {"effort": effort},
         "system": system,
         "tools": [BASH_TOOL, VIEW_IMAGE_TOOL],
         "messages": messages,

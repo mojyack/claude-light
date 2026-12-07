@@ -4,14 +4,25 @@ import time
 import urllib.error
 import urllib.request
 
-from .base import ApiError
+from .base import ApiError, combined, resolve as _resolve
 from .responses import read_response
 from .codex_auth import credentials
 from ..messages import as_blocks
 from ..terminal import Activity, META
 from ..tools import BASH_TOOL, VIEW_IMAGE_TOOL
 
-DEFAULT_MODEL = "gpt-6.1-sol"
+MODELS = ("gpt-6.1-sol", "gpt-6.1-terra")
+EFFORTS = ("low", "medium", "high", "xhigh")
+DEFAULT_MODEL = "gpt-6.1-sol-medium"
+
+
+def model_ids():
+    return combined(MODELS, EFFORTS)
+
+
+def resolve(model):
+    """model+effort id -> (api model, effort)."""
+    return _resolve(model, MODELS, EFFORTS)
 IDENTITY = "You are a coding agent."
 CHATGPT_URL = "https://chatgpt.com/backend-api/codex/responses"
 API_URL = "https://api.openai.com/v1/responses"
@@ -107,7 +118,9 @@ def normalize(response):
 
 
 def call_api(model, system, messages, cache):
-    body = {"model": model, "instructions": "\n\n".join(b["text"] for b in system),
+    model, effort = resolve(model)
+    body = {"model": model, "reasoning": {"effort": effort},
+            "instructions": "\n\n".join(b["text"] for b in system),
             "input": response_input(messages), "store": False, "stream": True,
             "include": ["reasoning.encrypted_content"],
             "tools": [{"type": "function", "name": tool["name"],

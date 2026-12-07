@@ -73,6 +73,8 @@ class AgentIntegration(unittest.TestCase):
             cache = AutoCacheState('Codex')
             run_turn([{"type": "text", "text": "system"}], session, cache, codex)
         self.assertEqual(len(requests), 2)
+        self.assertEqual(requests[0]['model'], 'gpt-6.1-sol')
+        self.assertEqual(requests[0]['reasoning'], {"effort": "medium"})
         replay = requests[1]['input']
         self.assertEqual(replay[1], reasoning)
         self.assertEqual(replay[2]['call_id'], 'call_1')
@@ -108,16 +110,19 @@ class AgentIntegration(unittest.TestCase):
         with patch.object(anthropic, 'load_token', return_value='fake'), patch.object(anthropic.urllib.request, 'urlopen', side_effect=transport):
             cache = CacheState('1h')
             run_turn([{"type": "text", "text": anthropic.IDENTITY}], session, cache, anthropic)
+        self.assertEqual(requests[0]['model'], 'claude-opus-5-5')
+        self.assertEqual(requests[0]['thinking'], {"type": "adaptive"})
+        self.assertEqual(requests[0]['output_config'], {"effort": "high"})
         self.assertEqual(requests[1]['messages'][-1]['content'][0]['content'], 'claude works')
         self.assertTrue(cache.cached)
         self.assertNotIn('cache_control', session.messages[0])
 
     def test_cli_selects_provider_and_resumes_it(self):
-        args = ['claude-light', '--provider', 'codex', '--model', 'custom', 'hello']
+        args = ['claude-light', '--provider', 'codex', '--model', 'gpt-6.1-terra-high', 'hello']
         with patch('sys.argv', args), patch.object(codex, 'authenticate'), patch.object(codex, 'post', return_value=response([text_item('hello')])):
             cli.main()
         saved = sessions.Session.load()
-        self.assertEqual((saved.provider, saved.model), ('codex', 'custom'))
+        self.assertEqual((saved.provider, saved.model), ('codex', 'gpt-6.1-terra-high'))
         with patch('sys.argv', ['claude-light', '-c', 'again']), patch.object(codex, 'authenticate'), patch.object(codex, 'post', return_value=response([text_item('again')])):
             cli.main()
         saved = sessions.Session.load()
@@ -125,6 +130,18 @@ class AgentIntegration(unittest.TestCase):
         with patch('sys.argv', ['claude-light', '-c', '--provider', 'claude']), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
             cli.main()
         self.assertEqual(error.exception.code, 2)
+
+    def test_cli_models_lists_model_effort_ids_and_exits(self):
+        for argv, provider in ((['claude-light', '--models'], anthropic),
+                               (['claude-light', '--provider', 'codex', '--models'], codex)):
+            out = io.StringIO()
+            with patch('sys.argv', argv), contextlib.redirect_stdout(out):
+                cli.main()
+            self.assertEqual(out.getvalue().splitlines(), provider.model_ids())
+        self.assertIn('claude-opus-5-5-high', anthropic.model_ids())
+        with patch('sys.argv', ['claude-light', '--provider', 'codex', '--model', 'gpt-6.1-sol', 'hi']), \
+                patch.object(codex, 'authenticate'), self.assertRaises(SystemExit):
+            cli.main()
 
     def test_legacy_session_and_interrupted_codex_call(self):
         path = self.root / 'old.json'
@@ -241,7 +258,9 @@ def agy_stream(*chunks, finish="STOP", usage=None):
     return stream
 
 
-AGY_MODELS = {"models": {"gemini-4-hydrogen-sonar": {}, "gemini-3.8-flash-tiered": {},
+AGY_MODELS = {"models": {"gemini-4-hydrogen-sonar": {"supportsThinking": True},
+                         "gemini-3.8-flash-tiered": {"supportsThinking": True},
+                         "tab_flash_lite_preview": {},
                          "claude-opus-5-5-disabled": {}}}
 
 
@@ -326,9 +345,18 @@ class AgyTests(unittest.TestCase):
         with self.transport([]):
             self.assertEqual(agy.resolve('gemini-4-hydrogen-high'), ('gemini-4-hydrogen-sonar', 'high'))
             self.assertEqual(agy.resolve('gemini-3.8-flash-low'), ('gemini-3.8-flash-tiered', 'low'))
-            self.assertEqual(agy.resolve('gemini-4-hydrogen-sonar'), ('gemini-4-hydrogen-sonar', None))
-            with self.assertRaisesRegex(ApiError, 'available: gemini-3.8-flash-tiered, gemini-4-hydrogen-sonar'):
-                agy.resolve('claude-opus-5-5-medium')
+            self.assertEqual(agy.model_ids(), [f'gemini-3.8-flash-{e}' for e in agy.LEVELS]
+                             + [f'gemini-4-hydrogen-{e}' for e in agy.LEVELS])
+            for bare in ('gemini-4-hydrogen', 'gemini-4-hydrogen-sonar', 'claude-opus-5-5-medium'):
+                with self.assertRaisesRegex(ApiError, 'available: gemini-3.8-flash-minimal, gemini-3.8-flash-low'):
+                    agy.resolve(bare)
+
+    def test_cli_models(self):
+        out = io.StringIO()
+        with patch('sys.argv', ['claude-light', '--provider', 'agy', '--models']), self.transport([]), \
+                contextlib.redirect_stdout(out):
+            cli.main()
+        self.assertEqual(out.getvalue().splitlines(), agy.model_ids())
 
     def test_unavailable_retries_once_then_errors_are_reported(self):
         busy = lambda: urllib.error.HTTPError('url', 503, 'busy', {}, io.BytesIO(
@@ -649,7 +677,17 @@ class MuseChatTests(unittest.TestCase):
         with patch('sys.argv', ['claude-light', '--provider', 'muse-chat', 'hi']), self.connect(fake):
             cli.main()
         saved = sessions.Session.load()
-        self.assertEqual((saved.provider, saved.model), ('muse-chat', 'auto/auto'))
-        with self.connect(FakeMuse([])), self.assertRaises(ApiError) as error:
-            muse_chat.check_model("other")
-        self.assertEqual(error.exception.code, 404)
+        self.assertEqual((saved.provider, saved.model), ('muse-chat', 'auto/auto-high'))
+        with self.connect(FakeMuse([])):
+            self.assertEqual(muse_chat.model_ids(), ['auto/auto-high'])
+            for bad in ("other", "auto/auto"):  # unknown, and bare without effort
+                with self.assertRaises(ApiError) as error:
+                    muse_chat.check_model(bad)
+                self.assertEqual(error.exception.code, 404)
+
+    def test_cli_models(self):
+        out = io.StringIO()
+        with patch('sys.argv', ['claude-light', '--provider', 'muse-chat', '--models']), \
+                self.connect(FakeMuse([])), contextlib.redirect_stdout(out):
+            cli.main()
+        self.assertEqual(out.getvalue().splitlines(), ['auto/auto-high'])

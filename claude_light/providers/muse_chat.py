@@ -20,11 +20,23 @@ import time
 import uuid
 
 from . import muse_gateway
-from .base import ApiError
+from .base import ApiError, combined, split_effort
 from ..messages import as_blocks
 from ..terminal import Activity, META
 
-DEFAULT_MODEL = "auto/auto"
+# Muse sets the effort itself (GET /config: llm.reasoning.*.effort
+# is "high"); the suffix only records it, it cannot be changed here.
+EFFORTS = ("high",)
+DEFAULT_MODEL = "auto/auto-high"
+
+
+def resolve(model):
+    """model+effort id -> (Muse model, effort); format only,
+    check_model() verifies the model against Muse itself."""
+    base, effort = split_effort(model, EFFORTS)
+    if base is None:
+        raise ApiError(404, f"unknown model {model}; available: {DEFAULT_MODEL}")
+    return base, effort
 IDENTITY = "You are a coding agent."
 CAPS = ["hotel_results", "chat_cancel", "delta_stream", "custom_reactions",
         "custom_reactions_facebook_thumbs_up_v1"]
@@ -102,16 +114,22 @@ def authenticate():
     gateway()
 
 
+def model_ids():
+    info = gateway().call("GET", "/model")
+    return combined([m.get("id") for m in info.get("available_models") or []], EFFORTS)
+
+
 def check_model(model):
     global _model_ok
     if _model_ok == model:
         return
     info = gateway().call("GET", "/model")
     ids = [m.get("id") for m in info.get("available_models") or []]
-    if model not in ids:
-        raise ApiError(404, f"unknown model {model}; available: {', '.join(ids)}")
-    if model != info.get("selected_model"):
-        raise ApiError(400, f"Muse is set to {info.get('selected_model')}; select {model}"
+    base, effort = split_effort(model, EFFORTS)
+    if effort is None or base not in ids:
+        raise ApiError(404, f"unknown model {model}; available: {', '.join(combined(ids, EFFORTS))}")
+    if base != info.get("selected_model"):
+        raise ApiError(400, f"Muse is set to {info.get('selected_model')}-high; select {model}"
                             " in Muse's settings or pass that --model")
     _model_ok = model
 
