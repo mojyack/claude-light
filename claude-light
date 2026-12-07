@@ -53,6 +53,7 @@ COLOR = _color_ok(sys.stdout)
 ERR_COLOR = _color_ok(sys.stderr)
 # SGR codes per kind of text. Claude's own text stays uncolored.
 USER, TOOL, META, ASK, ERROR, EVENT = "1", "36", "2", "33", "31", "35"
+TAG = "1;34"  # the [bash] / [image] / ... tag in front of a tool call
 PROMPT = "1;32"
 
 
@@ -66,6 +67,28 @@ def c(kind, text, enabled=None):
 def say(text, kind=None):
     """Print a line (in the color for `kind`, if given) and flush."""
     print(c(kind, text) if kind else text, flush=True)
+
+
+def tagged(tag, rest, kind):
+    """A "[tag] rest" line: the tag in the common TAG color, the rest in
+    the color for `kind`."""
+    return c(TAG, tag) + (" " + c(kind, rest) if rest else "")
+
+
+def say_tagged(tag, rest, kind):
+    print(tagged(tag, rest, kind), flush=True)
+
+
+def color_event(text):
+    """Event text in the EVENT color, with each line's leading [event] tag
+    in the TAG color."""
+    out = []
+    for ln in text.split("\n"):
+        if ln.startswith("[event] "):
+            out.append(tagged("[event]", ln[len("[event] "):], EVENT))
+        else:
+            out.append(c(EVENT, ln))
+    return "\n".join(out)
 
 
 def rl_prompt(prompt, kind):
@@ -277,14 +300,14 @@ class LineReader:
                 text = f.read().rstrip()
         except OSError as e:
             rc, text = None, ""
-            say(f"[editor: {e}]", ERROR)
+            say_tagged("[editor]", str(e), ERROR)
         finally:
             try:
                 os.unlink(path)
             except OSError:
                 pass
         if rc:
-            say(f"[editor exited with {rc}]", ERROR)
+            say_tagged("[editor]", f"exited with {rc}", ERROR)
         self.reshow(text if rc == 0 else typed)
 
 
@@ -1005,8 +1028,9 @@ def turn_tree(session):
         text = message_text(nodes[t]["message"])
         mark = "  <- here" if t == here else ""
         room = max(10, width - indent - len(label) - len(mark) - 3)
-        kind = EVENT if text.startswith("[event] ") else USER
-        return label + c(kind, clip(text, room)) + c(PROMPT, mark), next_turns(children[t])
+        shown = clip(text, room)
+        shown = color_event(shown) if text.startswith("[event] ") else c(USER, shown)
+        return label + shown + c(PROMPT, mark), next_turns(children[t])
 
     def walk(ts, prefix):
         """A straight run of turns stays in one column; at a fork every
@@ -1078,11 +1102,12 @@ def show_tool_use(block):
     inp = block.get("input") or {}
     if block["name"] == "bash":
         bg = " &" if inp.get("background") else ""
-        say(f"[bash{bg}] {inp.get('command', '')}", TOOL)
+        tag, rest = f"[bash{bg}]", inp.get("command", "")
     elif block["name"] == "view_image":
-        say(f"[image] {inp.get('path', '')}", TOOL)
+        tag, rest = "[image]", inp.get("path", "")
     else:
-        say(f"[{block['name']}]", TOOL)
+        tag, rest = f"[{block['name']}]", ""
+    say_tagged(tag, rest, TOOL)
 
 
 def show_history(messages):
@@ -1095,7 +1120,7 @@ def show_history(messages):
             if m["role"] == "user" and kind == "text":
                 text = block["text"]
                 if text.startswith("[event] "):
-                    say(text, EVENT)
+                    print(color_event(text), flush=True)
                 else:
                     print(c(PROMPT, "> ") + c(USER, text), flush=True)
             elif m["role"] == "assistant" and kind == "text":
@@ -1337,7 +1362,7 @@ def main():
         if kind == "eof":
             return
         if kind == "event":
-            say(text, EVENT)
+            print(color_event(text), flush=True)
         elif not text.strip() or slash_command(text.strip(), cache, session):
             continue
         add_input(session.messages, text)
