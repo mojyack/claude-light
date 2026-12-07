@@ -23,6 +23,7 @@ import ctypes
 import itertools
 import json
 import os
+import re
 import select
 import shutil
 import signal
@@ -88,6 +89,27 @@ def color_event(text):
             out.append(tagged("[event]", ln[len("[event] "):], EVENT))
         else:
             out.append(c(EVENT, ln))
+    return "\n".join(out)
+
+
+_BOLD_RE = re.compile(r"\*\*(?=\S)(.+?)(?<=\S)\*\*")
+
+
+def render_text(text):
+    """Claude's text with markdown **strong** shown in bold (markers
+    dropped), leaving fenced code blocks and `inline code` untouched."""
+    if not COLOR:
+        return text
+    out, fenced = [], False
+    for ln in text.split("\n"):
+        if ln.lstrip().startswith("```"):
+            fenced = not fenced
+        elif not fenced:
+            parts = ln.split("`")
+            for i in range(0, len(parts), 2):  # even: outside inline code
+                parts[i] = _BOLD_RE.sub("\033[1m\\1\033[22m", parts[i])
+            ln = "`".join(parts)
+        out.append(ln)
     return "\n".join(out)
 
 
@@ -1124,7 +1146,7 @@ def show_history(messages):
                 else:
                     print(c(PROMPT, "> ") + c(USER, text), flush=True)
             elif m["role"] == "assistant" and kind == "text":
-                say(block["text"])
+                say(render_text(block["text"]))
             elif kind == "tool_use":
                 show_tool_use(block)
 
@@ -1171,7 +1193,7 @@ def run_turn(system, session, cache):
             user_note = None  # message typed after interrupting a command
             for block in resp["content"]:
                 if block["type"] == "text":
-                    say(block["text"])
+                    say(render_text(block["text"]))
                 elif block["type"] == "tool_use":
                     end_turn = False
                     inp = block["input"]
