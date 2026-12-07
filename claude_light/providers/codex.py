@@ -1,0 +1,120 @@
+"""Codex Responses transport and translation to the shared block format."""
+import json
+import time
+import urllib.error
+import urllib.request
+
+from .base import ApiError
+from .responses import read_response
+from .codex_auth import credentials
+from ..messages import as_blocks
+from ..terminal import Activity, META
+from ..tools import BASH_TOOL, VIEW_IMAGE_TOOL
+
+DEFAULT_MODEL = "gpt-6.1-sol"
+IDENTITY = "You are a coding agent."
+CHATGPT_URL = "https://chatgpt.com/backend-api/codex/responses"
+API_URL = "https://api.openai.com/v1/responses"
+
+
+def authenticate():
+    return credentials()
+
+
+def input_content(content):
+    result = []
+    for block in as_blocks(content):
+        if block["type"] == "text":
+            result.append({"type": "input_text", "text": block["text"]})
+        elif block["type"] == "image":
+            source = block["source"]
+            result.append({"type": "input_image", "image_url":
+                           f"data:{source['media_type']};base64,{source['data']}"})
+    return result
+
+
+def response_input(messages):
+    """Replay complete output items, including encrypted reasoning, exactly once."""
+    items = []
+    for message in messages:
+        blocks = as_blocks(message["content"])
+        raw = [b["item"] for b in blocks if b["type"] == "codex_item"]
+        if raw:
+            items.extend(raw)
+            continue
+        # User content can contain results followed by a new prompt or event.
+        pending = []
+        for block in blocks:
+            if block["type"] == "tool_result":
+                if pending:
+                    items.append({"role": message["role"], "content": pending})
+                    pending = []
+                output = block["content"]
+                items.append({"type": "function_call_output", "call_id": block["tool_use_id"],
+                              "output": output if isinstance(output, str) else input_content(output)})
+            elif block["type"] == "text":
+                kind = "output_text" if message["role"] == "assistant" else "input_text"
+                text = {"type": kind, "text": block["text"]}
+                if kind == "output_text":
+                    text["annotations"] = []
+                pending.append(text)
+        if pending:
+            items.append({"role": message["role"], "content": pending})
+    return items
+
+
+def post(body):
+    for attempt in range(2):
+        token, account, chatgpt = credentials(force_refresh=bool(attempt))
+        headers = {"Content-Type": "application/json", "Accept": "text/event-stream",
+                   "Authorization": f"Bearer {token}", "originator": "claude-light"}
+        if account:
+            headers["ChatGPT-Account-ID"] = account
+        request = urllib.request.Request(CHATGPT_URL if chatgpt else API_URL,
+                                         data=json.dumps(body).encode(), headers=headers)
+        try:
+            with urllib.request.urlopen(request, timeout=300) as response:
+                return read_response(response)
+        except urllib.error.HTTPError as e:
+            if e.code == 401 and chatgpt and attempt == 0:
+                continue
+            raise ApiError(e.code, e.read().decode("utf-8", "replace")[:500]) from e
+
+
+def normalize(response):
+    blocks = []
+    for item in response.get("output", []):
+        blocks.append({"type": "codex_item", "item": item})
+        if item["type"] == "message":
+            for content in item.get("content", []):
+                if content["type"] in ("output_text", "refusal"):
+                    blocks.append({"type": "text", "text": content.get("text", content.get("refusal", ""))})
+        elif item["type"] == "function_call":
+            try:
+                arguments = json.loads(item["arguments"])
+                if not isinstance(arguments, dict):
+                    raise ValueError("arguments must be an object")
+            except (ValueError, TypeError) as e:
+                raise ApiError(502, f"invalid arguments for {item['name']}: {e}") from e
+            blocks.append({"type": "tool_use", "id": item["call_id"],
+                           "name": item["name"], "input": arguments})
+    usage = response.get("usage") or {}
+    cached = (usage.get("input_tokens_details") or {}).get("cached_tokens", 0)
+    return {"content": blocks,
+            "stop_reason": "tool_use" if any(b["type"] == "tool_use" for b in blocks) else "end_turn",
+            "usage": {"input_tokens": max(0, usage.get("input_tokens", 0) - cached),
+                      "cache_read_input_tokens": cached, "output_tokens": usage.get("output_tokens", 0)}}
+
+
+def call_api(model, system, messages, cache):
+    body = {"model": model, "instructions": "\n\n".join(b["text"] for b in system),
+            "input": response_input(messages), "store": False, "stream": True,
+            "include": ["reasoning.encrypted_content"],
+            "tools": [{"type": "function", "name": tool["name"],
+                       "parameters": tool["input_schema"], "strict": False}
+                      for tool in (BASH_TOOL, VIEW_IMAGE_TOOL)]}
+    started = time.monotonic()
+    with Activity("waiting for Codex", META):
+        response = normalize(post(body))
+    cache.record(body, started, response["usage"])
+    return response

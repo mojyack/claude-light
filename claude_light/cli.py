@@ -1,0 +1,181 @@
+"""Command-line options, slash commands, and interactive event loop."""
+import argparse
+import select
+import sys
+from .agent import run_turn, show_history
+from .cache import CacheState, CodexCacheState
+from .messages import add_input, repair
+from .providers import anthropic, codex
+from .providers.base import ApiError
+from .sessions import Session, turn_tree
+from .terminal import LineReader, PENDING, PROMPT, META, ERROR, say, color_event
+from .tools import JOBS, poll_jobs
+
+SLASH_HELP = """\
+/keepalive [on|off]  keep Claude prompt cache warm while idle (default on)
+/status              show cache, keep-alive, context and job status
+/tree                show the turns of this session as a tree
+/goto N              go back (or forward) to just after turn N of /tree
+                     (0: the start); typing there starts a new branch
+/help                this help
+Ctrl-G               edit the prompt in $VISUAL/$EDITOR
+Anything else is sent to the model."""
+
+
+def goto(session, node):
+    """Move to the end of a turn (None: the empty start) and show the
+    conversation up to there."""
+    session.move(node)
+    repair(session.messages)  # e.g. a branch that ended in a crash
+    session.save()
+    say("-" * 20, META)
+    show_history(session.messages)
+    say(f"-- moved ({len(session.messages)} messages) --", META)
+
+
+def slash_command(line, cache, session):
+    """Handle a claude-light command; returns False if `line` is not one
+    (then it goes to Claude, so paths like /etc/hosts still work)."""
+    words = line.split()
+    if not words:
+        return False
+    cmd, args = words[0], words[1:]
+    if cmd == "/keepalive" and len(args) <= 1:
+        if isinstance(cache, CodexCacheState):
+            say("[Codex manages caching automatically; keep-alive is unavailable]", META)
+            return True
+        if not args:
+            cache.keepalive = not cache.keepalive
+        elif args[0] in ("on", "off"):
+            cache.keepalive = args[0] == "on"
+        else:
+            say("usage: /keepalive [on|off]", ERROR)
+            return True
+        if cache.ttl is None:
+            say("[prompt caching is off (--cache-ttl off);"
+                " keep-alive has no effect]", META)
+        return True
+    if cmd == "/status" and not args:
+        return True  # the status line is printed before every prompt
+    if cmd == "/help" and not args:
+        say(SLASH_HELP, META)
+        return True
+    if cmd in ("/tree", "/goto") and len(args) <= 1:
+        session.sync()
+        lines, targets = turn_tree(session)
+        if cmd == "/tree" and not args:
+            say("\n".join(lines))
+        elif cmd == "/goto" and args and args[0].isdigit() \
+                and int(args[0]) < len(targets):
+            goto(session, targets[int(args[0])])
+        else:
+            say(f"usage: /goto N (0-{len(targets) - 1}, see /tree)", ERROR)
+        return True
+    return False
+
+
+def wait_idle(lr, cache):
+    """Show the prompt and wait for, whichever comes first: a line of
+    input, a background job event, or (meanwhile) keep-alive times.
+
+    Returns (kind, text, typed): ("line", text, ""), ("eof", None, "") or
+    ("event", text, typed) where typed is the partially typed input to put
+    back afterwards.
+    """
+    poller = select.poll()
+    poller.register(sys.stdin.fileno(), select.POLLIN)
+    while True:
+        timeouts = [t for t in (0.5 if JOBS else None, cache.keepalive_in())
+                    if t is not None]
+        timeout_ms = int(min(timeouts) * 1000) if timeouts else None
+        try:
+            ready = poller.poll(timeout_ms)
+        except KeyboardInterrupt:
+            lr.hide()  # Ctrl-C at the prompt discards the line
+            lr.reshow()
+            continue
+        if ready:
+            line = lr.feed()
+            if line is None:
+                return "eof", None, ""
+            if line is not PENDING:
+                return "line", line, ""
+            continue
+        event = poll_jobs()
+        if event:
+            return "event", event, lr.hide()
+        if cache.keepalive_in() == 0:
+            typed = lr.hide()
+            anthropic.keep_cache_alive(cache)
+            say(cache.status(), META)
+            lr.reshow(typed)
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="claude-light", description="Ultra-light Claude / Codex coding CLI")
+    ap.add_argument("prompt", nargs="?", help="one-shot task; omit for interactive mode")
+    ap.add_argument("--provider", choices=["claude", "codex"], help="backend (default: claude, or resumed session provider)")
+    ap.add_argument("--model", help="model id (default: provider default, or resumed session model)")
+    ap.add_argument("--cache-ttl", choices=["1h", "5m", "off"], default="1h",
+                    help="Claude prompt cache lifetime (default: 1h; off disables caching)")
+    ap.add_argument("--append-system-prompt", metavar="TEXT",
+                    help="text appended to the system prompt (not saved with the session)")
+    g = ap.add_mutually_exclusive_group()
+    g.add_argument("-c", "--continue", dest="cont", action="store_true",
+                   help="resume the most recent session in ./.claude-light/")
+    g.add_argument("-r", "--resume", metavar="SESSION",
+                   help="resume a specific session (id or path)")
+    args = ap.parse_args()
+
+    if args.cont or args.resume:
+        session = Session.load(args.resume)
+        show_history(session.messages)
+        say(f"-- resumed session {session.id} ({len(session.messages)} messages) --", META)
+    else:
+        session = Session.new()
+    if (args.cont or args.resume) and args.provider and args.provider != session.provider:
+        ap.error("cannot change provider when resuming a session; start a new session")
+    session.provider = args.provider or session.provider
+    provider = codex if session.provider == "codex" else anthropic
+    session.model = args.model or session.model or provider.DEFAULT_MODEL
+    cache = CodexCacheState() if session.provider == "codex" else CacheState(
+        None if args.cache_ttl == "off" else args.cache_ttl)
+
+    try:
+        provider.authenticate()  # fail early if not logged in
+    except (OSError, ValueError, KeyError, ApiError) as e:
+        ap.error(str(e))
+    system = [{"type": "text", "text": provider.IDENTITY}]
+    extra = (args.append_system_prompt or "").strip()
+    if extra:  # the API rejects empty text blocks
+        system.append({"type": "text", "text": extra})
+
+    def turn():
+        try:
+            run_turn(system, session, cache, provider)
+        except KeyboardInterrupt:
+            say("[interrupted]", META)
+
+    if args.prompt:
+        add_input(session.messages, args.prompt)
+        turn()
+        return
+    lr = LineReader()
+    typed = ""
+    while True:
+        say(cache.status(), META)
+        lr.show("> ", PROMPT, typed)
+        kind, text, typed = wait_idle(lr, cache)
+        if kind == "eof":
+            return
+        if kind == "event":
+            print(color_event(text), flush=True)
+        elif not text.strip() or slash_command(text.strip(), cache, session):
+            continue
+        add_input(session.messages, text)
+        turn()
+
+
+if __name__ == "__main__":
+    main()
+

@@ -1,0 +1,328 @@
+"""Tool schemas, image loading, and foreground/background shell jobs."""
+import atexit
+import base64
+import itertools
+import os
+import shutil
+import signal
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+from .terminal import ASK, META, TOOL, Activity, ask, say
+
+BASH_TOOL = {
+    "name": "bash",
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "command": {"type": "string"},
+            "timeout": {"type": "integer", "description": "Seconds; default 120, max 600."},
+            "background": {
+                "type": "boolean",
+                "description": "Return at once; later output and the exit arrive as [event] messages.",
+            },
+        },
+        "required": ["command"],
+    },
+}
+
+VIEW_IMAGE_TOOL = {
+    "name": "view_image",
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "path": {"type": "string"},
+        },
+        "required": ["path"],
+    },
+}
+
+
+def sniff_image(data):
+    """Media type of an image the API accepts, or None."""
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def view_image(path):
+    """Returns (tool_result content, is_error)."""
+    try:
+        data = Path(path).expanduser().read_bytes()
+    except OSError as e:
+        return f"cannot read {path}: {e}", True
+    media_type = sniff_image(data)
+    if media_type is None:
+        return f"{path}: not PNG, JPEG, GIF or WebP", True
+    return [
+        {"type": "text", "text": f"{path} ({media_type}, {len(data):,} bytes)"},
+        {"type": "image", "source": {
+            "type": "base64", "media_type": media_type,
+            "data": base64.b64encode(data).decode("ascii"),
+        }},
+    ], False
+
+
+class Job:
+    """A command running in the background, started by the model
+    (bash with background=true) or by the user (Ctrl-C, then b).
+
+    Its output goes straight to a log file (never a pipe, which would
+    stall the command while claude-light is busy waiting for the API).
+    New output and the exit are reported to the model as events.
+    """
+
+    def __init__(self, proc, log, command):
+        self.id = next(_job_ids)
+        self.proc = proc
+        self.log = log
+        self.command = command
+        self.reported = 0           # log bytes already shown to the model
+        self.size = 0               # log size at the last check
+        self.changed_at = None      # when new output was last seen
+        self.pending_since = None   # first unreported change
+        JOBS.append(self)
+
+
+JOBS = []  # running background jobs
+_job_ids = itertools.count(1)
+EVENT_QUIET = 2.0          # wait for output to pause this long before waking
+EVENT_MAX_DELAY = 10.0     # ...but no longer than this after the first change
+EVENT_MIN_INTERVAL = 30.0  # at most one wake-up per this many seconds
+EVENT_MAX_BYTES = 4000     # new output shown per job per event (the tail)
+_last_wake = -EVENT_MIN_INTERVAL
+
+
+_log_dir = None  # per-process directory for command output, under $TMPDIR or /tmp
+
+
+def new_log():
+    global _log_dir
+    if _log_dir is None:
+        _log_dir = Path(tempfile.mkdtemp(prefix="claude-light-"))
+    return _log_dir / f"{time.strftime('%Y%m%d-%H%M%S')}-{time.monotonic_ns()}.log"
+
+
+def start_command(command):
+    """Start a command detached from the terminal; returns (proc, log).
+    The log is deleted once the output has been read (foreground) or the
+    job has exited and its last output been reported (background)."""
+    log = new_log()
+    with open(log, "wb") as f:
+        p = subprocess.Popen(
+            ["bash", "-c", command], stdin=subprocess.DEVNULL,
+            stdout=f, stderr=subprocess.STDOUT, start_new_session=True,
+        )
+    return p, log
+
+
+def job_new_output(j, exited=False):
+    """Unreported output of a job (its tail if long); marks it reported."""
+    try:
+        size = j.log.stat().st_size
+    except OSError:
+        return None
+    if size <= j.reported:
+        return None
+    with open(j.log, "rb") as f:
+        start = max(j.reported, size - EVENT_MAX_BYTES)
+        f.seek(start)
+        data = f.read(size - start)
+    skipped = start - j.reported
+    j.reported = j.size = size
+    j.pending_since = None
+    text = data.decode("utf-8", "replace")
+    if skipped:
+        where = "dropped" if exited else f"in {j.log}"
+        text = f"(... {skipped:,} earlier bytes, {where} ...)\n" + text
+    return text
+
+
+def job_event_text(j, exited):
+    out = job_new_output(j, exited)
+    if exited:
+        j.log.unlink(missing_ok=True)
+    head = f"[event] job {j.id} (`{j.command}`)"
+    parts = []
+    if out:
+        parts.append(f"{head} new output:\n{out.rstrip(chr(10))}")
+    if exited:
+        parts.append(f"{head} exited with status {j.proc.returncode}.")
+    return "\n".join(parts) or None
+
+
+def collect_events(exited_only=False):
+    """Event text for all jobs (or only those that have exited, as checked
+    before every API call); exited jobs are dropped. None if nothing new."""
+    texts = []
+    for j in JOBS[:]:
+        exited = j.proc.poll() is not None
+        if exited:
+            JOBS.remove(j)
+        if exited or not exited_only:
+            texts.append(job_event_text(j, exited))
+    return "\n".join(t for t in texts if t) or None
+
+
+def poll_jobs():
+    """Check background jobs while idle; returns the event text to wake
+    the model with, or None. New output is batched (EVENT_QUIET /
+    EVENT_MAX_DELAY) and wake-ups are rate-limited (EVENT_MIN_INTERVAL)."""
+    global _last_wake
+    now = time.monotonic()
+    ready = False
+    for j in JOBS:
+        try:
+            size = j.log.stat().st_size
+        except OSError:
+            continue
+        if size != j.size:
+            j.size, j.changed_at = size, now
+            if j.pending_since is None:
+                j.pending_since = now
+        if j.proc.poll() is not None:
+            ready = True
+        elif j.pending_since is not None and (
+                now - j.changed_at >= EVENT_QUIET
+                or now - j.pending_since >= EVENT_MAX_DELAY):
+            ready = True
+    if not ready or now - _last_wake < EVENT_MIN_INTERVAL:
+        return None
+    _last_wake = now
+    return collect_events()
+
+
+def run_bash(command, timeout, background=False):
+    """Run a command; returns (output, is_error, user_note).
+
+    user_note is None normally, or the message the user typed after
+    interrupting the command with Ctrl-C. If the user chose to end the
+    turn instead, the command is killed and KeyboardInterrupt is raised.
+
+    The command runs in its own session with stdin at /dev/null: it cannot
+    read from or grab the terminal (no hanging on a password prompt or an
+    editor), and the terminal's Ctrl-C reaches only claude-light, which
+    then decides what happens to the command's process group.
+    """
+    p, log = start_command(command)
+    if background:
+        job = Job(p, log, command)
+        return f"(job {job.id}: pgid {p.pid}, log {log})", False, None
+    timeout = max(1, min(int(timeout or 120), 600))
+    start = time.monotonic()
+    note = user_note = job = None
+    end_turn = False
+    while True:
+        try:
+            # The deadline counts from the start, prompts included.
+            with Activity("running command", TOOL, start):
+                p.wait(timeout=max(0, start + timeout - time.monotonic()))
+            break
+        except subprocess.TimeoutExpired:
+            note = f"(timed out after {timeout}s)"
+            kill_group(p)
+            break
+        except KeyboardInterrupt:
+            elapsed = time.monotonic() - start
+            action, user_note = ask_after_interrupt()
+            if action == "cancel":
+                if p.poll() is not None:
+                    break  # finished while the prompt was open
+                say("[still waiting]", META)
+                continue
+            if action == "bg":
+                job = Job(p, log, command)
+                note = (f"(moved to background by the user after"
+                        f" {elapsed:.0f}s: job {job.id}, pgid {p.pid},"
+                        f" log {log})")
+            else:
+                kill_group(p)
+                note = f"(killed by the user after {elapsed:.0f}s)"
+                end_turn = user_note is None
+            break
+    data = log.read_bytes()
+    out = data.decode("utf-8", "replace")[-8000:]
+    if job:
+        # Output so far goes into this tool result; events report only
+        # what comes after.
+        job.reported = job.size = len(data)
+    else:
+        log.unlink(missing_ok=True)
+    if note:
+        out = (out.rstrip("\n") + "\n" if out else "") + note
+    result = (out or "(no output)", bool(note) or p.returncode != 0, user_note)
+    if end_turn:
+        raise BashInterrupted(result)
+    return result
+
+
+class BashInterrupted(KeyboardInterrupt):
+    """The user killed a command and chose to end the turn."""
+
+    def __init__(self, result):
+        super().__init__()
+        self.result = result
+
+
+def kill_group(p):
+    """SIGTERM the command's process group, SIGKILL it if still alive."""
+    for sig, grace in ((signal.SIGTERM, 2), (signal.SIGKILL, 5)):
+        try:
+            os.killpg(p.pid, sig)
+        except ProcessLookupError:
+            return
+        try:
+            p.wait(timeout=grace)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+
+
+@atexit.register
+def kill_jobs():
+    for j in JOBS:
+        if j.proc.poll() is None:
+            say(f"[killing background job {j.id} (pid {j.proc.pid}): {j.command}]", META)
+            kill_group(j.proc)
+    if _log_dir is not None:
+        shutil.rmtree(_log_dir, ignore_errors=True)
+
+
+CHECK_ON_IT = ("The command looks stuck. It is still running; check on its state"
+               " (output so far, processes) before deciding what to do.")
+
+
+def ask_after_interrupt():
+    """Ask what to do with an interrupted, still running command.
+
+    Returns (action, message): action is "kill", "bg" or "cancel" (keep
+    waiting as if Ctrl-C had not been pressed); message is the text for
+    the model, or None to end the turn (only with "kill").
+    """
+    say("[command interrupted] k: kill it / b: keep it running in the"
+        " background so the model can check on it / c: cancel, keep waiting", ASK)
+    try:
+        choice = ask("[K/b/c] ", ASK).strip().lower()
+        if choice.startswith("c"):
+            return "cancel", None
+        bg = choice.startswith("b")
+        say("message for the model (empty: "
+            + ("ask it to check on the command" if bg else "end the turn")
+            + "):", ASK)
+        line = ask(">> ", ASK)
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return "kill", None
+    if bg:
+        return "bg", line if line.strip() else CHECK_ON_IT
+    return "kill", line if line.strip() else None
+
+
