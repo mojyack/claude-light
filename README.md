@@ -1,12 +1,13 @@
 # claude-light
 
-A minimal Claude / Codex coding agent using only the Python standard library.
-It runs its own agent loop directly against the Anthropic Messages API or
-OpenAI Responses API, without launching Claude Code or Codex for inference.
+A minimal Claude / Codex / Antigravity coding agent using only the Python
+standard library. It runs its own agent loop directly against the Anthropic
+Messages API, OpenAI Responses API or Antigravity's Gemini API, without
+launching Claude Code, Codex or agy for inference.
 
 - Two tools: `bash` (foreground or background) and `view_image`
 - Near-empty system prompt, no permission prompts, no CLAUDE.md/skills/plugins
-- Claude prompt caching with idle keep-alive; Codex automatic caching; background job output wakes the model as `[event]` messages
+- Claude prompt caching with idle keep-alive; Codex / Antigravity automatic caching; background job output wakes the model as `[event]` messages
 - Sessions saved to `./.claude-light/` and resumable, as a tree you can rewind and branch
 
 ## Usage
@@ -17,6 +18,8 @@ claude-light "fix the failing test"   # one-shot
 claude-light --model claude-sonnet-5-5 "..."   # pick a model (default: claude-opus-5-5)
 claude-light --provider codex "fix the failing test"  # Codex (default: gpt-6.1-sol)
 claude-light --provider codex --model gpt-6.1-terra "..."
+claude-light --provider agy "fix the failing test"    # Antigravity (default: gemini-4-hydrogen-medium)
+claude-light --provider agy --model gemini-4-hydrogen-high "..."
 claude-light --cache-ttl 5m           # prompt cache lifetime: 1h (default) / 5m / off
 claude-light --append-system-prompt "Answer in Japanese."   # extra system prompt
 claude-light -c                       # resume the latest session in this directory
@@ -25,8 +28,11 @@ claude-light -r 20261207-013000       # resume a specific session
 
 The provider and model are saved with each session; `-c` / `-r` reuse them.
 Older sessions load as Claude sessions. Start a new session to change provider.
-`--cache-ttl` and `/keepalive` apply to Claude; Codex manages caching automatically
-and sends no idle keep-alive requests.
+`--cache-ttl` and `/keepalive` apply to Claude; Codex and Antigravity manage
+caching automatically and send no idle keep-alive requests.
+
+Antigravity models take the ids `agy models` lists: a model and its thinking
+level (`-low`, `-medium`, `-high`). An unknown id lists the available ones.
 
 At the prompt: `/keepalive [on|off]`, `/status`, `/tree`, `/goto N`, `/help`.
 `/tree` shows the turns of the session (every branch) numbered, `[0]`
@@ -63,6 +69,12 @@ use `https://api.openai.com/v1/responses`.
 See [official OpenAI authentication documentation](https://learn.chatgpt.com/docs/auth)
 and [Responses function calling](https://developers.openai.com/api/docs/guides/function-calling).
 
+For Antigravity, it reads the Google login of the Antigravity CLI from
+`~/.gemini/antigravity-cli/antigravity-oauth-token`, so run `agy` once and log
+in first. Refreshed tokens are written back (agy keeps working with them).
+Requests go to the Cloud Code Assist endpoint agy uses, on the account's
+Antigravity quota.
+
 The executable imports the sibling `claude_light/` package. Keep them together;
 symlinking the executable onto `PATH` still works.
 
@@ -78,6 +90,8 @@ symlinking the executable onto `PATH` still works.
 - `claude_light/providers/anthropic.py`: Claude authentication and Messages API
 - `claude_light/providers/codex.py`: Responses streaming and history translation
 - `claude_light/providers/codex_auth.py`: Codex credentials and OAuth refresh
+- `claude_light/providers/agy.py`: Antigravity (Gemini) streaming and history translation
+- `claude_light/providers/agy_auth.py`: agy credentials and Google OAuth refresh
 
 Run offline integration tests (no credentials or network needed):
 

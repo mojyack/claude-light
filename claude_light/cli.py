@@ -3,13 +3,16 @@ import argparse
 import select
 import sys
 from .agent import run_turn, show_history
-from .cache import CacheState, CodexCacheState
+from .cache import CacheState, AutoCacheState
 from .messages import add_input, repair
-from .providers import anthropic, codex
+from .providers import agy, anthropic, codex
 from .providers.base import ApiError
 from .sessions import Session, turn_tree
 from .terminal import LineReader, PENDING, PROMPT, META, ERROR, say, color_event
 from .tools import JOBS, poll_jobs
+
+PROVIDERS = {"claude": anthropic, "codex": codex, "agy": agy}
+AUTO_CACHE_LABELS = {"codex": "Codex", "agy": "Antigravity"}
 
 SLASH_HELP = """\
 /keepalive [on|off]  keep Claude prompt cache warm while idle (default on)
@@ -41,8 +44,9 @@ def slash_command(line, cache, session):
         return False
     cmd, args = words[0], words[1:]
     if cmd == "/keepalive" and len(args) <= 1:
-        if isinstance(cache, CodexCacheState):
-            say("[Codex manages caching automatically; keep-alive is unavailable]", META)
+        if isinstance(cache, AutoCacheState):
+            say(f"[{cache.label} manages caching automatically;"
+                " keep-alive is unavailable]", META)
             return True
         if not args:
             cache.keepalive = not cache.keepalive
@@ -112,9 +116,9 @@ def wait_idle(lr, cache):
 
 
 def main():
-    ap = argparse.ArgumentParser(prog="claude-light", description="Ultra-light Claude / Codex coding CLI")
+    ap = argparse.ArgumentParser(prog="claude-light", description="Ultra-light Claude / Codex / Antigravity coding CLI")
     ap.add_argument("prompt", nargs="?", help="one-shot task; omit for interactive mode")
-    ap.add_argument("--provider", choices=["claude", "codex"], help="backend (default: claude, or resumed session provider)")
+    ap.add_argument("--provider", choices=["claude", "codex", "agy"], help="backend: claude, codex or agy (Antigravity) (default: claude, or resumed session provider)")
     ap.add_argument("--model", help="model id (default: provider default, or resumed session model)")
     ap.add_argument("--cache-ttl", choices=["1h", "5m", "off"], default="1h",
                     help="Claude prompt cache lifetime (default: 1h; off disables caching)")
@@ -136,10 +140,10 @@ def main():
     if (args.cont or args.resume) and args.provider and args.provider != session.provider:
         ap.error("cannot change provider when resuming a session; start a new session")
     session.provider = args.provider or session.provider
-    provider = codex if session.provider == "codex" else anthropic
+    provider = PROVIDERS[session.provider]
     session.model = args.model or session.model or provider.DEFAULT_MODEL
-    cache = CodexCacheState() if session.provider == "codex" else CacheState(
-        None if args.cache_ttl == "off" else args.cache_ttl)
+    cache = CacheState(None if args.cache_ttl == "off" else args.cache_ttl) \
+        if provider is anthropic else AutoCacheState(AUTO_CACHE_LABELS[session.provider])
 
     try:
         provider.authenticate()  # fail early if not logged in

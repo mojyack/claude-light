@@ -13,9 +13,9 @@ import urllib.error
 
 from claude_light import cli, sessions, tools
 from claude_light.agent import run_turn
-from claude_light.cache import CacheState, CodexCacheState
+from claude_light.cache import AutoCacheState, CacheState
 from claude_light.messages import repair
-from claude_light.providers import anthropic, codex, codex_auth
+from claude_light.providers import agy, agy_auth, anthropic, codex, codex_auth
 from claude_light.providers.base import ApiError
 
 
@@ -70,7 +70,7 @@ class AgentIntegration(unittest.TestCase):
         session.provider, session.model = 'codex', codex.DEFAULT_MODEL
         session.messages.append({"role": "user", "content": "run a command"})
         with patch.object(codex, 'credentials', return_value=('token', 'account', True)), patch.object(codex.urllib.request, 'urlopen', side_effect=transport):
-            cache = CodexCacheState()
+            cache = AutoCacheState('Codex')
             run_turn([{"type": "text", "text": "system"}], session, cache, codex)
         self.assertEqual(len(requests), 2)
         replay = requests[1]['input']
@@ -223,6 +223,192 @@ class AuthTests(unittest.TestCase):
             with patch.object(codex_auth.urllib.request, 'urlopen') as request:
                 self.assertEqual(codex_auth.credentials(), (token, 'account', True))
                 request.assert_not_called()
+
+
+def agy_stream(*chunks, finish="STOP", usage=None):
+    """An Antigravity SSE body: one event per list of parts, the last one finishing."""
+    events = []
+    for i, parts in enumerate(chunks):
+        candidate = {"content": {"role": "model", "parts": parts}}
+        response = {"candidates": [candidate]}
+        if i == len(chunks) - 1:
+            candidate["finishReason"] = finish
+            response["usageMetadata"] = usage or {"promptTokenCount": 100, "cachedContentTokenCount": 40,
+                                                  "candidatesTokenCount": 7, "thoughtsTokenCount": 3}
+        events.append("data: " + json.dumps({"response": response, "traceId": "t"}) + "\r\n\r\n")
+    stream = io.BytesIO("".join(events).encode())
+    stream.headers = {"Content-Type": "text/event-stream"}
+    return stream
+
+
+AGY_MODELS = {"models": {"gemini-4-hydrogen-sonar": {}, "gemini-3.8-flash-tiered": {},
+                         "claude-opus-5-5-disabled": {}}}
+
+
+class AgyTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        for name, value in (("SESSION_DIR", self.root / '.claude-light'),):
+            p = patch.object(sessions, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        for name in ("_project", "_models"):
+            p = patch.object(agy, name, None)
+            p.start()
+            self.addCleanup(p.stop)
+        p = patch.object(agy, "access_token", return_value="token")
+        self.token = p.start()
+        self.addCleanup(p.stop)
+        self.stdout = contextlib.redirect_stdout(io.StringIO())
+        self.stdout.__enter__()
+        self.addCleanup(self.stdout.__exit__, None, None, None)
+
+    def transport(self, generations):
+        """urlopen stand-in: answers project/model lookups, records generate bodies."""
+        self.requests = []
+        generations = iter(generations)
+
+        def urlopen(request, timeout=None):
+            self.assertEqual(request.get_header('User-agent'), 'antigravity')
+            method = request.full_url.removeprefix(agy.API)
+            body = json.loads(request.data)
+            if method == 'loadCodeAssist':
+                return WireResponse({"cloudaicompanionProject": "proj"}, sse=False)
+            if method == 'fetchAvailableModels':
+                self.assertEqual(body, {"project": "proj"})
+                return WireResponse(AGY_MODELS, sse=False)
+            self.assertEqual(method, 'streamGenerateContent?alt=sse')
+            self.requests.append(body)
+            result = next(generations)
+            if isinstance(result, Exception):
+                raise result
+            return result
+        return patch.object(agy.urllib.request, 'urlopen', side_effect=urlopen)
+
+    def test_tool_loop_signatures_images_and_resume(self):
+        image = self.root / 'x.png'
+        image.write_bytes(b'\x89PNG\r\n\x1a\nimage')
+        first = agy_stream(
+            [{"thoughtSignature": "sig", "functionCall": {"name": "bash", "args": {"command": "printf ok"}, "id": "c1"}}],
+            [{"functionCall": {"name": "view_image", "args": {"path": str(image)}}}])
+        second = agy_stream([{"text": "all "}], [{"text": "done"}, {"thoughtSignature": "sig2", "text": ""}])
+        session = sessions.Session.new()
+        session.provider, session.model = 'agy', agy.DEFAULT_MODEL
+        session.messages.append({"role": "user", "content": "go"})
+        cache = AutoCacheState('Antigravity')
+        with self.transport([first, second]):
+            run_turn([{"type": "text", "text": agy.IDENTITY}], session, cache, agy)
+        first_req, second_req = self.requests
+        self.assertEqual(first_req['project'], 'proj')
+        self.assertEqual(first_req['model'], 'gemini-4-hydrogen-sonar')
+        self.assertEqual(first_req['request']['generationConfig'], {"thinkingConfig": {"thinkingLevel": "medium"}})
+        self.assertEqual(first_req['request']['systemInstruction'], {"parts": [{"text": agy.IDENTITY}]})
+        model_turn, results = second_req['request']['contents'][1:]
+        # Replayed exactly, signature included, and the missing id is not invented.
+        self.assertEqual(model_turn['parts'][0]['thoughtSignature'], 'sig')
+        self.assertNotIn('id', model_turn['parts'][1]['functionCall'])
+        bash, view = (p['functionResponse'] for p in results['parts'])
+        self.assertEqual(bash, {"name": "bash", "id": "c1", "response": {"output": "ok"}})
+        self.assertNotIn('id', view)
+        self.assertEqual(view['name'], 'view_image')
+        self.assertEqual(view['parts'][0]['inlineData']['mimeType'], 'image/png')
+        self.assertEqual(cache.context, 110)
+        self.assertIsNone(cache.keepalive_in())
+        # Text chunks are joined; the saved session replays the same way.
+        texts = [b['text'] for b in session.messages[-1]['content'] if b['type'] == 'text']
+        self.assertEqual(texts, ['all done'])
+        saved = sessions.Session.load()
+        self.assertEqual(agy.contents(saved.messages), agy.contents(session.messages))
+
+    def test_model_resolution(self):
+        with self.transport([]):
+            self.assertEqual(agy.resolve('gemini-4-hydrogen-high'), ('gemini-4-hydrogen-sonar', 'high'))
+            self.assertEqual(agy.resolve('gemini-3.8-flash-low'), ('gemini-3.8-flash-tiered', 'low'))
+            self.assertEqual(agy.resolve('gemini-4-hydrogen-sonar'), ('gemini-4-hydrogen-sonar', None))
+            with self.assertRaisesRegex(ApiError, 'available: gemini-3.8-flash-tiered, gemini-4-hydrogen-sonar'):
+                agy.resolve('claude-opus-5-5-medium')
+
+    def test_unavailable_retries_once_then_errors_are_reported(self):
+        busy = lambda: urllib.error.HTTPError('url', 503, 'busy', {}, io.BytesIO(
+            json.dumps({"error": {"code": 503, "message": "No capacity"}}).encode()))
+        session = [{"role": "user", "content": "hi"}]
+        with self.transport([busy(), agy_stream([{"text": "hi"}])]), patch.object(agy.time, 'sleep') as sleep:
+            result = agy.call_api('gemini-4-hydrogen-low', [{"type": "text", "text": "s"}], session, AutoCacheState('A'))
+        sleep.assert_called_once()
+        self.assertEqual(result['stop_reason'], 'end_turn')
+        with self.transport([busy(), busy()]), patch.object(agy.time, 'sleep'), self.assertRaisesRegex(ApiError, 'No capacity'):
+            agy.call_api('gemini-4-hydrogen-low', [{"type": "text", "text": "s"}], session, AutoCacheState('A'))
+        for body in (b'', b'data: {broken\n\n', b'data: {"error": {"code": 429, "message": "quota"}}\n\n'):
+            stream = io.BytesIO(body)
+            with self.subTest(body=body), self.assertRaises(ApiError):
+                agy.read_stream(stream)
+        with self.assertRaisesRegex(ApiError, 'SAFETY'):
+            agy.normalize(*agy.read_stream(agy_stream([], finish="SAFETY")))
+
+    def test_unauthorized_refreshes_once(self):
+        error = urllib.error.HTTPError('url', 401, 'unauthorized', {}, io.BytesIO(b'{}'))
+        with patch.object(agy.urllib.request, 'urlopen', side_effect=[error, WireResponse({"cloudaicompanionProject": "p"}, sse=False)]):
+            self.assertEqual(agy.authenticate(), 'p')
+        self.assertEqual([c.kwargs for c in self.token.call_args_list], [{'force_refresh': False}, {'force_refresh': True}])
+
+    def test_interrupted_call_and_cli(self):
+        messages = [{"role": "assistant", "content": agy.normalize(
+            [{"functionCall": {"name": "bash", "args": {"command": "sleep 9"}, "id": "c1"}}], {}, "STOP")['content']}]
+        repair(messages)
+        reply = agy.contents(messages)[1]['parts'][0]['functionResponse']
+        self.assertEqual(reply['response'], {"error": "(interrupted by user)"})
+        with patch('sys.argv', ['claude-light', '--provider', 'agy', 'hello']), self.transport([agy_stream([{"text": "hello"}])]):
+            cli.main()
+        saved = sessions.Session.load()
+        self.assertEqual((saved.provider, saved.model), ('agy', agy.DEFAULT_MODEL))
+
+
+class AgyAuthTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / 'antigravity-oauth-token'
+        for p in (patch.object(agy_auth, 'token_path', return_value=self.path),
+                  patch.object(agy_auth, 'client_secrets', return_value=['secret']),
+                  patch.object(agy_auth, '_known_secret', None)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def write(self, expiry):
+        self.path.write_text(json.dumps({"token": {"access_token": "old", "token_type": "Bearer",
+            "refresh_token": "refresh", "expiry": expiry, "expires_in": 3599}, "auth_method": "consumer"}))
+
+    def test_valid_expired_and_missing(self):
+        with self.assertRaisesRegex(ValueError, 'agy'):
+            agy_auth.access_token()
+        self.write('2999-01-01T00:00:00.123456789+09:00')
+        with patch.object(agy_auth.urllib.request, 'urlopen') as request:
+            self.assertEqual(agy_auth.access_token(), 'old')
+            request.assert_not_called()
+        self.write('2000-01-01T00:00:00.123456789+09:00')
+        with patch.object(agy_auth.urllib.request, 'urlopen', return_value=WireResponse(
+                {"access_token": "new", "expires_in": 3599}, sse=False)) as request:
+            self.assertEqual(agy_auth.access_token(), 'new')
+        sent = request.call_args.args[0]
+        self.assertIn(b'grant_type=refresh_token', sent.data)
+        saved = json.loads(self.path.read_text())
+        self.assertEqual(saved['token']['refresh_token'], 'refresh')
+        self.assertEqual(saved['auth_method'], 'consumer')
+        self.assertGreater(agy_auth.expiry_time(saved['token']['expiry']), time.time() + 3000)
+        self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
+
+    def test_wrong_secret_is_skipped(self):
+        self.write('2000-01-01T00:00:00+09:00')
+        wrong = urllib.error.HTTPError(agy_auth.TOKEN_URL, 401, 'Unauthorized', {},
+                                       io.BytesIO(b'{"error": "invalid_client"}'))
+        with patch.object(agy_auth, 'client_secrets', return_value=['bad', 'good']), \
+                patch.object(agy_auth.urllib.request, 'urlopen', side_effect=[
+                    wrong, WireResponse({"access_token": "new"}, sse=False)]) as request:
+            self.assertEqual(agy_auth.access_token(), 'new')
+        self.assertIn(b'client_secret=good', request.call_args.args[0].data)
+        self.assertEqual(agy_auth._known_secret, 'good')
 
 
 if __name__ == '__main__':

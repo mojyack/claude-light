@@ -89,13 +89,15 @@ class CacheState:
 
 
 
-class CodexCacheState(CacheState):
-    """OpenAI manages caching automatically; Anthropic keep-alives don't apply."""
+class AutoCacheState(CacheState):
+    """The provider caches automatically (Codex, Antigravity); Anthropic
+    keep-alives don't apply."""
 
-    def __init__(self):
+    def __init__(self, label):
         super().__init__(None, keepalive=False)
+        self.label = label
 
     def status(self):
         context = f"{self.context:,} tok" if self.context is not None else "-"
         jobs = f" | jobs {len(tools.JOBS)}" if tools.JOBS else ""
-        return f"[Codex automatic caching | context {context}{jobs}]"
+        return f"[{self.label} automatic caching | context {context}{jobs}]"
