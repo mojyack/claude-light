@@ -1,5 +1,6 @@
 """Command-line options, slash commands, and interactive event loop."""
 import argparse
+import os
 import select
 import sys
 from .agent import NORMAL_STOPS, run_turn, show_history
@@ -167,7 +168,10 @@ def main():
         provider.resolve(session.model)  # and if the model+effort id is unknown
     except (OSError, ValueError, KeyError, ApiError) as e:
         ap.error(str(e))
-    system = [{"type": "text", "text": provider.IDENTITY}]
+    # Without it the model sometimes guesses (cd ~) and goes looking for
+    # the files it was asked about.
+    system = [{"type": "text", "text": provider.IDENTITY},
+              {"type": "text", "text": f"Working directory: {os.getcwd()}"}]
     extra = (args.append_system_prompt or "").strip()
     if extra:  # the API rejects empty text blocks
         system.append({"type": "text", "text": extra})

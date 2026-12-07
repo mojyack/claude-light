@@ -159,6 +159,18 @@ class AgentIntegration(unittest.TestCase):
         saved = sessions.Session.load()
         self.assertEqual(saved.messages[-1], {"role": "assistant", "content": [{"type": "text", "text": "partial"}]})
 
+    def test_cli_tells_the_model_the_working_directory(self):
+        bodies = []
+        def transport(request, **kwargs):
+            bodies.append(json.loads(request.data))
+            return WireResponse({"content": [{"type": "text", "text": "ok"}], "stop_reason": "end_turn",
+                                 "usage": {"input_tokens": 1, "output_tokens": 1}}, sse=False)
+        with patch('sys.argv', ['claude-light', 'hi']), patch.object(anthropic, 'load_token', return_value='fake'), \
+                patch.object(anthropic.urllib.request, 'urlopen', side_effect=transport):
+            cli.main()
+        texts = [b['text'] for b in bodies[0]['system']]
+        self.assertEqual(texts, [anthropic.IDENTITY, f"Working directory: {os.getcwd()}"])
+
     def test_empty_reply_is_not_saved(self):
         outputs = [{"content": [], "stop_reason": "end_turn"}]
         session = sessions.Session.new()

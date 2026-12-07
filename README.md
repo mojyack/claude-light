@@ -7,7 +7,8 @@ Responses API, Antigravity's Gemini API or a muse.ai side chat, without
 launching Claude Code, Codex or agy for inference.
 
 - Two tools: `bash` (foreground or background) and `view_image`
-- Near-empty system prompt, no permission prompts, no CLAUDE.md/skills/plugins
+- Near-empty system prompt (the provider's identity line and the working directory),
+  no permission prompts, no CLAUDE.md/skills/plugins
 - Claude prompt caching with idle keep-alive; Codex / Antigravity automatic caching; Muse server-side context; background job output wakes the model as `[event]` messages
 - Sessions saved outside the project and resumable, as a tree you can rewind and branch
 
