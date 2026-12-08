@@ -8,8 +8,8 @@ from .cache import CacheState, AutoCacheState
 from .messages import add_input, repair
 from .providers import agy, anthropic, codex, muse_chat
 from .providers.base import ApiError
-from .sessions import Session, turn_tree
-from .terminal import LineReader, PENDING, PROMPT, META, ERROR, say, color_event
+from .sessions import Session, is_turn_start, turn_tree
+from .terminal import ASK, LineReader, PENDING, PROMPT, META, ERROR, ask, say, color_event
 from .sandbox import Sandbox
 from . import tools
 from .tools import JOBS, poll_jobs
@@ -23,6 +23,8 @@ SLASH_HELP = """\
 /tree                show the turns of this session as a tree
 /goto N              go back (or forward) to just after turn N of /tree
                      (0: the start); typing there starts a new branch
+/delete N            delete turn N of /tree and every turn after it
+                     (not one leading to where you are)
 /help                this help
 Ctrl-G               edit the prompt in $VISUAL/$EDITOR
 Anything else is sent to the model."""
@@ -37,6 +39,41 @@ def goto(session, node):
     say("-" * 20, META)
     show_history(session.messages)
     say(f"-- moved ({len(session.messages)} messages) --", META)
+
+
+def plural(n, word):
+    return f"{n} {word}{'s' * (n != 1)}"
+
+
+def delete(session, start, number):
+    """Delete turn `number` (first node `start`) and everything after it,
+    after asking; with Muse, also the side chats only they referred to."""
+    ids = set(session.subtree(start))
+    gone = [n["message"] for i, n in enumerate(session.nodes) if i in ids]
+    kept = [n["message"] for i, n in enumerate(session.nodes) if i not in ids]
+    chats = []
+    if session.provider == "muse-chat":
+        chats = sorted(muse_chat.side_chats(gone) - muse_chat.side_chats(kept))
+    after = sum(map(is_turn_start, gone)) - 1
+    counts = [plural(len(gone), "message")] + ([plural(len(chats), "Muse side chat")] if chats else [])
+    what = (f"turn {number}" + (f" and the {plural(after, 'turn')} after it" if after else "")
+            + f" ({', '.join(counts)})")
+    try:
+        answer = ask(f"delete {what}? [y/N] ", ASK).strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        answer = ""
+        print()
+    if answer not in ("y", "yes"):
+        say("[not deleted]", META)
+        return
+    session.delete(start)
+    for sid in chats:
+        try:
+            muse_chat.delete_side_chat(sid)
+        except ApiError as e:
+            say(f"[could not delete Muse side chat {sid}: {e}]", ERROR)
+    say(f"[deleted {what}]", META)
+    say("\n".join(turn_tree(session)[0]))  # the numbers have changed
 
 
 def slash_command(line, cache, session):
@@ -67,16 +104,24 @@ def slash_command(line, cache, session):
     if cmd == "/help" and not args:
         say(SLASH_HELP, META)
         return True
-    if cmd in ("/tree", "/goto") and len(args) <= 1:
+    if cmd in ("/tree", "/goto", "/delete") and len(args) <= 1:
         session.sync()
-        lines, targets = turn_tree(session)
+        lines, targets, starts = turn_tree(session)
+        n = int(args[0]) if args and args[0].isdigit() else None
         if cmd == "/tree" and not args:
             say("\n".join(lines))
-        elif cmd == "/goto" and args and args[0].isdigit() \
-                and int(args[0]) < len(targets):
-            goto(session, targets[int(args[0])])
-        else:
+        elif cmd == "/goto" and n is not None and n < len(targets):
+            goto(session, targets[n])
+        elif cmd == "/goto":
             say(f"usage: /goto N (0-{len(targets) - 1}, see /tree)", ERROR)
+        elif n is not None and 0 < n < len(starts) and starts[n] not in session.path_ids:
+            delete(session, starts[n], n)
+        elif n is not None and 0 < n < len(starts):
+            say(f"[turn {n} leads to where you are; /goto another turn first]", ERROR)
+        elif len(starts) == 1:
+            say("[no turns to delete]", ERROR)
+        else:
+            say(f"usage: /delete N (1-{len(starts) - 1}, see /tree)", ERROR)
         return True
     return False
 

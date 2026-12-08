@@ -343,6 +343,30 @@ def rename(sid):
         pass
 
 
+def side_chats(messages):
+    """The side chats `messages` refer to."""
+    return {b["session_id"] for m in messages if m["role"] == "assistant"
+            for b in as_blocks(m["content"]) if b.get("type") == "muse_ref"}
+
+
+def delete_side_chat(sid):
+    """Delete side chat `sid` on the server (when /delete has removed the
+    last turns that referred to it); raises ApiError."""
+    if _sub and _sub[0] == sid and _gw is not None:
+        drop_subscription(_gw)
+    try:
+        gateway().call("POST", "/session/delete",
+                       {"session_id": sid, "method": "/api/session/delete"})
+    except ApiError:
+        raise
+    except Exception as e:  # e.g. a connection that died while idle
+        disconnect()
+        raise ApiError(502, str(e)) from e
+    _heads.pop(sid, None)
+    _interrupted.pop(sid, None)
+    _reprime.discard(sid)
+
+
 # ---------------------------------------------------------------- protocol
 def tool_names(messages):
     return {b["id"]: b["name"] for m in messages if m["role"] == "assistant"

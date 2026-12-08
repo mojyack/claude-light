@@ -24,11 +24,11 @@ class Session:
     """Conversation tree persisted to SESSION_DIR/<id>.json.
 
     Every message is a node {"parent": id, "message": ...} (id = index in
-    `nodes`, never reused); `head` is the current position. `messages` is
-    the plain list of messages from the root to the head, which the agent
-    loop appends to and edits in place as before; save() turns whatever
-    differs from the stored path into new nodes, so continuing from an
-    earlier position simply grows a new branch.
+    `nodes`, renumbered only by delete()); `head` is the current position.
+    `messages` is the plain list of messages from the root to the head,
+    which the agent loop appends to and edits in place as before; save()
+    turns whatever differs from the stored path into new nodes, so
+    continuing from an earlier position simply grows a new branch.
 
     The file is rewritten after every API round trip, so at most the
     in-flight request is lost on a crash.
@@ -95,6 +95,41 @@ class Session:
             self.nodes.append({"parent": ids[-1] if ids else None, "message": m})
             ids.append(len(self.nodes) - 1)
 
+    def subtree(self, top):
+        """Node `top` and every node below it."""
+        children = [[] for _ in self.nodes]
+        for i, n in enumerate(self.nodes):
+            if n["parent"] is not None:
+                children[n["parent"]].append(i)
+        out, stack = [], [top]
+        while stack:
+            i = stack.pop()
+            out.append(i)
+            stack.extend(children[i])
+        return sorted(out)
+
+    def delete(self, top):
+        """Remove node `top` and everything below it (not the current
+        path) for good and renumber the remaining nodes."""
+        self.sync()
+        gone = set(self.subtree(top))
+        if gone & set(self.path_ids):
+            raise ValueError("cannot delete the current path")
+        renum, nodes = {}, []
+        for i, n in enumerate(self.nodes):
+            if i not in gone:
+                renum[i] = len(nodes)
+                nodes.append(n)
+        for n in nodes:
+            if n["parent"] is not None:
+                n["parent"] = renum[n["parent"]]
+        self.nodes = nodes
+        self.path_ids = [renum[i] for i in self.path_ids]
+        if self.nodes:
+            self.save()
+        else:  # nothing left: like a new session, no file
+            self.path.unlink(missing_ok=True)
+
     def save(self):
         self.sync()
         if not self.nodes:
@@ -149,8 +184,9 @@ def turn_tree(session):
     """Number the turns of the session for /tree and /goto.
 
     A turn is a turn start and the messages after it up to the next turn
-    start. Returns (lines, targets): display lines, and for each number N
-    the node at the end of turn N (targets[0] = None: the empty start).
+    start. Returns (lines, targets, starts): display lines, and for each
+    number N the node at the end of turn N (targets[0] = None: the empty
+    start) and its first node (starts[0] = None).
     """
     nodes = session.nodes
     children = [[] for _ in nodes]
@@ -191,11 +227,12 @@ def turn_tree(session):
         here = nodes[here]["parent"]
 
     lines = [c(META, "[0] (start)") + c(PROMPT, "  <- here" if here is None else "")]
-    targets = [None]
+    targets, starts = [None], [None]
 
     def line(t, indent):
         """Display line of turn `t` (numbering it) and the turns after it."""
         targets.append(turn_end(t))
+        starts.append(t)
         label = f"[{len(targets) - 1}] "
         text = message_text(nodes[t]["message"])
         mark = "  <- here" if t == here else ""
@@ -217,6 +254,6 @@ def turn_tree(session):
             walk(sub, prefix + ("  " if last else "│ "))
 
     walk(next_turns(roots), "")
-    return lines, targets
+    return lines, targets, starts
 
 

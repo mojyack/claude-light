@@ -82,6 +82,7 @@ each conversation on its server, so it works differently:
 - Turns cannot be taken back on the server: after `/goto` (or resuming a
   branch the side chat has moved past) the conversation is replayed into a
   new side chat. Ctrl-C cancels Muse's reply and stays in the same side chat.
+  `/delete` also deletes the side chats that only the deleted turns used.
 - The meter's `in` adds up Muse's `[usage]` context tokens of every model
   call (Muse's own tool steps too); Muse reports no cache figures.
 - The model is Muse's own setting (`auto/auto`), whose effort Muse fixes
@@ -99,12 +100,16 @@ the available list. The effort goes to the API as `output_config.effort`
 `xhigh` on the models its API lists for the account. Muse's effort is set
 by Muse itself (high), so muse-chat has the single id `auto/auto-high`.
 
-At the prompt: `/keepalive [on|off]`, `/status`, `/tree`, `/goto N`, `/help`.
+At the prompt: `/keepalive [on|off]`, `/status`, `/tree`, `/goto N`,
+`/delete N`, `/help`.
 `/tree` shows the turns of the session (every branch) numbered, `[0]`
 being the start; `/goto N` jumps back or forward to just after turn N, and
 what you type there grows a new branch (to redo turn N, `/goto` the turn
 before it). Only the conversation moves; files changed by commands stay as
-they are. Ctrl-G opens
+they are. `/delete N` asks, then deletes turn N and every turn after it
+(the rest of that branch and any branches off it) from the session file
+for good; turns on the way to where you are cannot be deleted (`/goto`
+elsewhere first). The turns are numbered again afterwards. Ctrl-G opens
 the typed text in `$VISUAL`/`$EDITOR` (default `vi`) and puts what you
 save back at the prompt (multi-line is fine); Enter sends it. Ctrl-C while a
 command runs lets you kill it (`k`), move it to the background (`b`) or

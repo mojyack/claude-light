@@ -240,6 +240,85 @@ class AgentIntegration(unittest.TestCase):
         self.assertTrue(tools.view_image(str(self.root / 'missing'))[1])
 
 
+class DeleteTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.session_dir = patch.object(sessions, "SESSION_DIR", Path(self.tmp.name))
+        self.session_dir.start()
+        self.addCleanup(self.session_dir.stop)
+        self.out = io.StringIO()
+        self.stdout = contextlib.redirect_stdout(self.out)
+        self.stdout.__enter__()
+        self.addCleanup(self.stdout.__exit__, None, None, None)
+
+    def tree(self):
+        """[0] one, then [1] two / [2] three, [3] two' / [4] three',
+        [5] two'' (here): turns 2-5 are /tree's numbers 2-6."""
+        user = lambda t: {"role": "user", "content": t}
+        reply = lambda t: {"role": "assistant", "content": [{"type": "text", "text": t}]}
+        session = sessions.Session.new()
+        session.messages += [user("one"), reply("1"), user("two"), reply("2"), user("three"), reply("3")]
+        session.save()
+        for branch in (["two'", "three'"], ["two''"]):
+            session.move(session.path_ids[1])
+            for t in branch:
+                session.messages += [user(t), reply(t)]
+            session.save()
+        return session
+
+    def command(self, line, session, answer="y"):
+        self.out.seek(0)
+        self.out.truncate()
+        with patch.object(cli, "ask", return_value=answer) as asked:
+            self.assertTrue(cli.slash_command(line, None, session))
+        return self.out.getvalue(), asked
+
+    def texts(self, messages):
+        return [sessions.message_text(m) for m in messages]
+
+    def test_deletes_a_branch_and_renumbers(self):
+        session = self.tree()
+        out, asked = self.command("/delete 4", session)
+        self.assertIn("delete turn 4 and the 1 turn after it (4 messages)?", asked.call_args[0][0])
+        self.assertIn("[deleted turn 4", out)
+        self.assertIn("[4] two''  <- here", out)  # the tree after renumbering
+        loaded = sessions.Session.load(str(session.path))
+        self.assertEqual(len(loaded.nodes), 8)
+        self.assertNotIn("two'", self.texts(n["message"] for n in loaded.nodes))
+        self.assertEqual(self.texts(loaded.messages), ["one", "1", "two''", "two''"])
+        self.assertEqual(len(sessions.turn_tree(loaded)[1]), 5)
+        # The rest of the tree still works: go to the other branch.
+        self.command("/goto 3", loaded)
+        self.assertEqual(loaded.messages[4]["content"], "three")
+
+    def test_refuses_the_current_path_and_asks_first(self):
+        session = self.tree()
+        before = session.path.read_text()
+        for line, error in [("/delete 1", "leads to where you are"), ("/delete 6", "leads to where you are"),
+                            ("/delete 0", "usage: /delete N (1-6"), ("/delete 7", "usage"), ("/delete x", "usage")]:
+            out, asked = self.command(line, session)
+            self.assertIn(error, out)
+            asked.assert_not_called()
+        out, _ = self.command("/delete 2", session, answer="")
+        self.assertIn("[not deleted]", out)
+        self.assertEqual(session.path.read_text(), before)
+        with self.assertRaises(ValueError):
+            session.delete(session.path_ids[2])
+
+    def test_deleting_everything_from_the_start_removes_the_file(self):
+        session = self.tree()
+        self.command("/goto 0", session)
+        self.command("/delete 1", session)
+        self.assertEqual((session.nodes, session.messages), ([], []))
+        self.assertFalse(session.path.exists())
+        out, _ = self.command("/delete 1", session)
+        self.assertIn("[no turns to delete]", out)
+        session.messages.append({"role": "user", "content": "again"})
+        session.save()
+        self.assertEqual(len(sessions.Session.load(str(session.path)).nodes), 1)
+
+
 class TransportTests(unittest.TestCase):
     def test_sse_with_missing_or_misleading_content_type(self):
         for headers in ({}, {"Content-Type": "text/plain"},
@@ -730,6 +809,39 @@ class MuseChatTests(unittest.TestCase):
             self.turn(session)
         self.assertEqual(session.messages[-1]["content"][1]["text"], "complete answer")
         self.assertIn("-- in 1,000 / out 10 |", self.stdout.__enter__().getvalue())
+
+    def test_delete_removes_side_chats_no_other_turn_refers_to(self):
+        ref = lambda chat, seq: {"role": "assistant", "content": [
+            {"type": "muse_ref", "session_id": chat, "seq": seq, "text": "ok"}, {"type": "text", "text": "ok"}]}
+        session = self.session()  # [1] go: side chat A
+        session.messages.append(ref("A", 1))
+        session.save()
+        for text, chat in [("same chat", "A"), ("own chat", "C"), ("here", "B")]:
+            session.move(session.path_ids[1])
+            session.messages += [{"role": "user", "content": text}, ref(chat, 2)]
+            session.save()
+        muse_chat._heads.update(A=2, B=2, C=2)
+        fake = FakeMuse([])
+        with self.connect(fake), patch.object(cli, "ask", return_value="y") as asked:
+            cli.slash_command("/delete 2", None, session)  # A is still turn 1's
+            self.assertNotIn("side chat", asked.call_args[0][0])
+            cli.slash_command("/delete 2", None, session)  # C is only its own
+            self.assertIn("(2 messages, 1 Muse side chat)?", asked.call_args[0][0])
+        self.assertEqual([c for c in fake.calls if c[0] == "/session/delete"],
+                         [("/session/delete", {"session_id": "C", "method": "/api/session/delete"})])
+        self.assertEqual(muse_chat._heads, {"A": 2, "B": 2})
+        self.assertEqual(len(session.nodes), 4)
+        # A failed deletion is reported; the turns are deleted all the same.
+        session.move(session.path_ids[1])
+        session.messages += [{"role": "user", "content": "more"}, ref("D", 3)]
+        session.save()
+        session.move(session.path_ids[1])
+        fake.call = lambda *a, **k: (_ for _ in ()).throw(ApiError(500, "boom"))
+        with self.connect(fake), patch.object(cli, "ask", return_value="y"):
+            cli.slash_command("/delete 3", None, session)
+        self.assertIn("could not delete Muse side chat D: API error 500: boom",
+                      self.stdout.__enter__().getvalue())
+        self.assertEqual(len(session.nodes), 4)
 
     def test_parse_and_clean(self):
         raw = ('Checking.\n```\n<bash background="true" timeout="x">\nmake\n</bash>\n```\n'
