@@ -89,6 +89,7 @@ class Job:
         self.size = 0               # log size at the last check
         self.changed_at = None      # when new output was last seen
         self.pending_since = None   # first unreported change
+        self.truncated = False      # some output was left out; keep the log
         JOBS.append(self)
 
 
@@ -98,10 +99,14 @@ EVENT_QUIET = 2.0          # wait for output to pause this long before waking
 EVENT_MAX_DELAY = 10.0     # ...but no longer than this after the first change
 EVENT_MIN_INTERVAL = 30.0  # at most one wake-up per this many seconds
 EVENT_MAX_BYTES = 4000     # new output shown per job per event (the tail)
+OUTPUT_MAX_CHARS = 8000    # output shown of a foreground command (the tail)
 _last_wake = -EVENT_MIN_INTERVAL
 
 
-_log_dir = None  # per-process directory for command output, under $TMPDIR or /tmp
+# Per-process directory for command output, under $TMPDIR or /tmp. A log
+# whose output was shown only in part is kept (the model was told where it
+# is) until the directory is removed at exit.
+_log_dir = None
 
 
 # The sandbox.Sandbox the model's commands run in (--sandbox), or None.
@@ -119,8 +124,9 @@ def start_command(command):
     """Start a command detached from the terminal (in SANDBOX if set);
     returns (proc, log). The log is deleted once the output has been read
     (foreground) or the job has exited and its last output been reported
-    (background). The log and /dev/null are opened here, outside the
-    sandbox, so they work whatever it allows."""
+    (background), unless the output was shown only in part. The log and
+    /dev/null are opened here, outside the sandbox, so they work whatever
+    it allows."""
     log = new_log()
     with open(log, "wb") as f:
         p = subprocess.Popen(
@@ -131,7 +137,7 @@ def start_command(command):
     return p, log
 
 
-def job_new_output(j, exited=False):
+def job_new_output(j):
     """Unreported output of a job (its tail if long); marks it reported."""
     try:
         size = j.log.stat().st_size
@@ -148,14 +154,14 @@ def job_new_output(j, exited=False):
     j.pending_since = None
     text = data.decode("utf-8", "replace")
     if skipped:
-        where = "dropped" if exited else f"in {j.log}"
-        text = f"(... {skipped:,} earlier bytes, {where} ...)\n" + text
+        j.truncated = True
+        text = f"(... {skipped:,} earlier bytes omitted; full output in {j.log} ...)\n" + text
     return text
 
 
 def job_event_text(j, exited):
-    out = job_new_output(j, exited)
-    if exited:
+    out = job_new_output(j)
+    if exited and not j.truncated:
         j.log.unlink(missing_ok=True)
     head = f"[event] job {j.id} (`{j.command}`)"
     parts = []
@@ -256,12 +262,17 @@ def run_bash(command, timeout, background=False):
                 end_turn = user_note is None
             break
     data = log.read_bytes()
-    out = data.decode("utf-8", "replace")[-8000:]
+    out = data.decode("utf-8", "replace")
+    omitted = len(out) - OUTPUT_MAX_CHARS
+    if omitted > 0:
+        out = (f"(... {omitted:,} earlier chars omitted; full output in {log} ...)\n"
+               + out[-OUTPUT_MAX_CHARS:])
     if job:
         # Output so far goes into this tool result; events report only
         # what comes after.
         job.reported = job.size = len(data)
-    else:
+        job.truncated = omitted > 0
+    elif omitted <= 0:
         log.unlink(missing_ok=True)
     if note:
         out = (out.rstrip("\n") + "\n" if out else "") + note
