@@ -15,7 +15,7 @@ from .agy_auth import access_token
 from .base import ApiError, combined, split_effort
 from ..messages import as_blocks, merge_roles
 from ..terminal import Activity, META
-from ..tools import BASH_TOOL, VIEW_IMAGE_TOOL
+from ..tools import GEMINI_EDIT_TOOLS, model_tools
 
 # Same ids as `agy models`: a model and its thinking level.
 DEFAULT_MODEL = "gemini-4-hydrogen-medium"
@@ -276,7 +276,7 @@ def call_api(model, system, messages, cache):
                  "systemInstruction": {"parts": [{"text": b["text"]} for b in system]},
                  "tools": [{"functionDeclarations": [
                      {"name": tool["name"], "parameters": tool["input_schema"]}
-                     for tool in (BASH_TOOL, VIEW_IMAGE_TOOL)]}],
+                     for tool in model_tools(GEMINI_EDIT_TOOLS)]}],
                  "generationConfig": generation}
         started = time.monotonic()
         for attempt in range(2):

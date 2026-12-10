@@ -48,8 +48,14 @@ class ParseTests(unittest.TestCase):
             value = tweaks.parse(f"forbid-big-search=/:{link}:{tmp}/missing,")
             self.assertEqual(value, {"forbid-big-search": ["/", os.path.realpath(tmp)]})
 
+    def test_without_value(self):
+        self.assertEqual(tweaks.parse("enable-edit-tool"), {"enable-edit-tool": True})
+        self.assertEqual(tweaks.describe(tweaks.parse("enable-edit-tool,forbid-big-search=/")),
+                         "enable-edit-tool, forbid-big-search (/)")
+
     def test_errors(self):
         for spec, message in (("nope", "unknown tweak 'nope'"),
+                              ("enable-edit-tool=1", "takes no value"),
                               ("forbid-big-search,forbid-big-search", "given twice"),
                               ("forbid-big-search=", "empty value"),
                               ("forbid-big-search=usr", "not an absolute path")):
@@ -93,7 +99,7 @@ class ShimTests(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
         self.addCleanup(lambda: tools._log_dir and __import__("shutil").rmtree(tools._log_dir))
-        tools.install_tweaks(tweaks.parse(f"forbid-big-search={self.root}/big"))
+        tools.install_shims(tweaks.parse(f"forbid-big-search={self.root}/big"))
 
     def run_in(self, command):
         out, is_error, _ = tools.run_bash(f"cd {self.root} && {command}", 10)
@@ -136,7 +142,7 @@ class ShimTests(unittest.TestCase):
     def test_cli_installs_the_shims(self):
         argv = ["claude-light", "-T", f"forbid-big-search={self.root}/big", "--models"]
         with patch("sys.argv", argv), patch.dict(os.environ, {"CLAUDE_LIGHT_TWEAKS": "nope"}), \
-                patch.object(tools, "install_tweaks") as install, \
+                patch.object(tools, "install_shims") as install, \
                 patch.object(cli.PROVIDERS["claude"], "model_ids", return_value=[]), \
                 contextlib.redirect_stdout(io.StringIO()):
             cli.main()

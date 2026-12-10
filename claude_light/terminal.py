@@ -27,6 +27,7 @@ COLOR = _color_ok(sys.stdout)
 ERR_COLOR = _color_ok(sys.stderr)
 # SGR codes per kind of text. The model's own text stays uncolored.
 USER, TOOL, META, ASK, ERROR, EVENT = "1", "36", "2", "33", "31", "35"
+DIFF_ADD, DIFF_DEL = "32", "31"  # lines an edit adds / removes
 TAG = "1;34"  # the [bash] / [image] / ... tag in front of a tool call
 PROMPT = "1;32"
 

@@ -1,4 +1,4 @@
-"""Tool schemas, image loading, and foreground/background shell jobs."""
+"""Tool schemas, file edits, image loading, and foreground/background shell jobs."""
 import atexit
 import base64
 import itertools
@@ -38,6 +38,107 @@ VIEW_IMAGE_TOOL = {
         "required": ["path"],
     },
 }
+
+# Whether the model gets a file edit tool (the enable-edit-tool tweak),
+# in the format its provider's models were trained on: Anthropic's text
+# editor, Codex's apply_patch, the Gemini CLI's replace and write_file,
+# or for Muse an edit command (edit.main).
+EDIT_TOOL_ON = False
+
+
+def model_tools(edit_tools=()):
+    """The tools given to the model, in the common (Anthropic) schema;
+    edit_tools: the provider's trained ones, given with EDIT_TOOL_ON."""
+    return [BASH_TOOL, VIEW_IMAGE_TOOL] + (list(edit_tools) if EDIT_TOOL_ON else [])
+
+
+TEXT_EDITOR_TOOL = {"type": "text_editor_20250728", "name": "str_replace_based_edit_tool"}
+
+# apply_patch is a freeform tool (not JSON) with this grammar, as in the
+# Codex CLI.
+APPLY_PATCH_GRAMMAR = r'''start: begin_patch hunk+ end_patch
+begin_patch: "*** Begin Patch" LF
+end_patch: "*** End Patch" LF?
+
+hunk: add_hunk | delete_hunk | update_hunk
+add_hunk: "*** Add File: " filename LF add_line+
+delete_hunk: "*** Delete File: " filename LF
+update_hunk: "*** Update File: " filename LF change_move? change?
+
+filename: /(.+)/
+add_line: "+" /(.*)/ LF -> line
+
+change_move: "*** Move to: " filename LF
+change: (change_context | change_line)+ eof_line?
+change_context: ("@@" | "@@ " /(.+)/) LF
+change_line: ("+" | "-" | " ") /(.*)/ LF
+eof_line: "*** End of File" LF
+
+%import common.LF
+'''
+APPLY_PATCH_TOOL = {
+    "type": "custom", "name": "apply_patch",
+    "description": "Use the `apply_patch` tool to edit files. This is a FREEFORM tool, so do not wrap the patch in JSON.",
+    "format": {"type": "grammar", "syntax": "lark", "definition": APPLY_PATCH_GRAMMAR},
+}
+GEMINI_EDIT_TOOLS = [
+    {"name": "replace",
+     "description": ("Replaces text within a file. By default, replaces a single occurrence,"
+                     " but can replace multiple occurrences when expected_replacements is"
+                     " specified. old_string must match the file exactly, including all"
+                     " whitespace and indentation, with enough context to be unique."),
+     "input_schema": {"type": "object", "properties": {
+         "file_path": {"type": "string"},
+         "old_string": {"type": "string"},
+         "new_string": {"type": "string"},
+         "expected_replacements": {"type": "integer",
+                                   "description": "Number of replacements expected; default 1."},
+     }, "required": ["file_path", "old_string", "new_string"]}},
+    {"name": "write_file",
+     "description": "Writes content to a file, creating it (and its directories) or overwriting it.",
+     "input_schema": {"type": "object", "properties": {
+         "file_path": {"type": "string"}, "content": {"type": "string"},
+     }, "required": ["file_path", "content"]}},
+]
+EDIT_TOOL_NAMES = ("str_replace_based_edit_tool", "apply_patch", "replace", "write_file")
+
+
+def edit_request(name, inp):
+    """A call of one of EDIT_TOOL_NAMES -> an edit.run() request."""
+    if name == "apply_patch":
+        return {"op": "patch", "patch": inp.get("patch") or ""}
+    if name == "replace":
+        count = inp.get("expected_replacements")
+        return {"op": "replace", "path": inp.get("file_path"),
+                "edits": [(inp.get("old_string") or "", inp.get("new_string") or "",
+                           1 if count in (None, "") else int(count))]}
+    if name == "write_file":
+        return {"op": "create", "path": inp.get("file_path"), "text": inp.get("content") or ""}
+    command, path = inp.get("command"), inp.get("path")
+    if command == "str_replace":
+        return {"op": "replace", "path": path, "name": "old_str",
+                "edits": [(inp.get("old_str") or "", inp.get("new_str") or "", 1)]}
+    if command == "create":
+        return {"op": "create", "path": path, "text": inp.get("file_text") or ""}
+    if command == "insert":
+        return {"op": "insert", "path": path, "line": inp.get("insert_line"),
+                "text": inp.get("new_str", inp.get("insert_text")) or ""}
+    if command == "view":
+        return {"op": "view", "path": path, "view_range": inp.get("view_range")}
+    return {"op": command}
+
+
+def run_edit(name, inp):
+    """Run an edit tool call; returns (output, is_error). With a sandbox,
+    a change runs in a child process entered into it."""
+    from . import edit
+    try:
+        req = edit_request(name, inp)
+    except (TypeError, ValueError) as e:
+        return f"invalid arguments: {e}", True
+    if SANDBOX and req["op"] != "view":
+        return edit.run_child(req, SANDBOX.enter)
+    return edit.run(req)
 
 
 def sniff_image(data):
@@ -128,13 +229,18 @@ def new_log():
     return tmp_dir() / f"{time.strftime('%Y%m%d-%H%M%S')}-{time.monotonic_ns()}.log"
 
 
-def install_tweaks(tweaks):
-    """Set up the shims enforcing the tweaks (tweaks.parse) for all
-    commands from now on."""
+def install_shims(tweaks, edit_command=False):
+    """Set up the shims for all commands from now on: those enforcing the
+    tweaks (tweaks.parse), and the edit command (edit.main) if asked for
+    (for a provider without client tools)."""
     global SHIM_DIR
     from . import tweaks as tweaks_mod
     bin_dir = tmp_dir() / "bin"
-    SHIM_DIR = str(bin_dir.resolve()) if tweaks_mod.install(tweaks, bin_dir) else None
+    installed = tweaks_mod.install(tweaks, bin_dir)
+    if edit_command:
+        tweaks_mod.write_script(bin_dir, "edit", "from claude_light.edit import main\nmain()\n")
+        installed = True
+    SHIM_DIR = str(bin_dir.resolve()) if installed else None
 
 
 # The command goes to bash in the environment, not in its arguments: there

@@ -1,13 +1,64 @@
 """Shared agent loop, tool dispatch, and conversation rendering."""
+import difflib
 import time
 from .messages import as_blocks, usage_counts, repair, add_user_text
 from .providers.base import ApiError
-from .tools import collect_events, run_bash, view_image, BashInterrupted
-from .terminal import ERROR, ERR_COLOR, META, PROMPT, USER, TOOL, c, say, say_tagged, render_text, color_event
+from .tools import EDIT_TOOL_NAMES, collect_events, run_bash, run_edit, view_image, BashInterrupted
+from .terminal import (ERROR, ERR_COLOR, META, PROMPT, USER, TOOL, DIFF_ADD, DIFF_DEL,
+                       c, say, say_tagged, render_text, color_event)
+
+DIFF_MAX_LINES = 40  # of an edit shown to the user
+
+
+def show_diff(lines):
+    """Print +/- lines of an edit in color (the rest plain), at most
+    DIFF_MAX_LINES of them."""
+    for ln in lines[:DIFF_MAX_LINES]:
+        kind = DIFF_ADD if ln.startswith("+") else DIFF_DEL if ln.startswith("-") else None
+        say(ln, kind)
+    if len(lines) > DIFF_MAX_LINES:
+        say(f"(... {len(lines) - DIFF_MAX_LINES} more lines)", META)
+
+
+def replacement_diff(old, new):
+    """Changed lines of replacing old with new, with a line of context."""
+    return [ln.rstrip("\n") for ln in difflib.unified_diff(
+        old.splitlines(), new.splitlines(), n=1, lineterm="")][2:]
+
+
+def show_edit(name, inp):
+    """Print an edit tool call: what it changes and how."""
+    path = inp.get("file_path") or inp.get("path") or ""
+    command = inp.get("command")
+    if name == "apply_patch":
+        say_tagged("[patch]", "", TOOL)
+        show_diff([ln for ln in (inp.get("patch") or "").strip("\n").split("\n")
+                   if ln.strip() not in ("*** Begin Patch", "*** End Patch")])
+    elif command == "view":
+        rng = inp.get("view_range")
+        say_tagged("[view]", path + (f" {rng[0]}-{rng[1]}" if rng else ""), TOOL)
+    elif command == "insert":
+        say_tagged("[edit]", f"{path} (after line {inp.get('insert_line')})", TOOL)
+        show_diff(["+" + ln for ln in (inp.get("new_str") or "").removesuffix("\n").split("\n")])
+    else:
+        old = inp.get("old_string", inp.get("old_str")) or ""
+        new = inp.get("new_string", inp.get("new_str")) or ""
+        text = inp.get("content", inp.get("file_text"))
+        if name == "write_file" or command == "create" or not old:
+            text = new if text is None else text
+            say_tagged("[write]", f"{path} ({len(text.splitlines())} lines)", TOOL)
+            return
+        count = str(inp.get("expected_replacements") or 1)
+        say_tagged("[edit]", path + (f" ({count} places)" if count != "1" else ""), TOOL)
+        show_diff(replacement_diff(old, new))
+
 
 def show_tool_use(block):
     """Print a tool call the way it is shown when it runs."""
     inp = block.get("input") or {}
+    if block["name"] in EDIT_TOOL_NAMES:
+        show_edit(block["name"], inp)
+        return
     if block["name"] == "bash":
         bg = " &" if inp.get("background") else ""
         tag, rest = f"[bash{bg}]", inp.get("command", "")
@@ -121,6 +172,10 @@ def run_turn(system, session, cache, provider):
                                 (out, is_err, _), end_turn = e.result, True
                         elif block["name"] == "view_image":
                             out, is_err = view_image(inp.get("path", ""))
+                        elif block["name"] in EDIT_TOOL_NAMES:
+                            out, is_err = run_edit(block["name"], inp)
+                            if is_err:
+                                say(out.split("\n", 1)[0], ERROR)
                         else:
                             out, is_err = f"unknown tool: {block['name']}", True
                     results.append({

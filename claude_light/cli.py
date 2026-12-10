@@ -244,8 +244,9 @@ def main():
         system.append({"type": "text", "text": sandbox.describe()})
         say("[sandbox: commands can write to "
             + (", ".join(sandbox.paths) if sandbox.paths else "nothing") + "]", META)
+    tools.EDIT_TOOL_ON = "enable-edit-tool" in tweak_values
+    tools.install_shims(tweak_values, tools.EDIT_TOOL_ON and getattr(provider, "EDIT_COMMAND", False))
     if tweak_values:
-        tools.install_tweaks(tweak_values)
         say(f"[tweaks: {tweaks.describe(tweak_values)}]", META)
     extra = (args.append_system_prompt or "").strip()
     if extra:  # the API rejects empty text blocks

@@ -9,7 +9,7 @@ from .responses import read_response
 from .codex_auth import credentials
 from ..messages import as_blocks
 from ..terminal import Activity, META
-from ..tools import BASH_TOOL, VIEW_IMAGE_TOOL
+from ..tools import APPLY_PATCH_TOOL, model_tools
 
 MODELS = ("gpt-6.1-sol", "gpt-6.1-terra")
 EFFORTS = ("low", "medium", "high", "xhigh")
@@ -47,11 +47,13 @@ def input_content(content):
 def response_input(messages):
     """Replay complete output items, including encrypted reasoning, exactly once."""
     items = []
+    custom = set()  # call ids of freeform tool calls: their output differs
     for message in messages:
         blocks = as_blocks(message["content"])
         raw = [b["item"] for b in blocks if b["type"] == "codex_item"]
         if raw:
             items.extend(raw)
+            custom.update(i["call_id"] for i in raw if i.get("type") == "custom_tool_call")
             continue
         # User content can contain results followed by a new prompt or event.
         pending = []
@@ -61,7 +63,9 @@ def response_input(messages):
                     items.append({"role": message["role"], "content": pending})
                     pending = []
                 output = block["content"]
-                items.append({"type": "function_call_output", "call_id": block["tool_use_id"],
+                kind = ("custom_tool_call_output" if block["tool_use_id"] in custom
+                        else "function_call_output")
+                items.append({"type": kind, "call_id": block["tool_use_id"],
                               "output": output if isinstance(output, str) else input_content(output)})
             elif block["type"] == "text":
                 kind = "output_text" if message["role"] == "assistant" else "input_text"
@@ -102,6 +106,9 @@ def normalize(response):
                 refused = refused or content["type"] == "refusal"
                 if content["type"] in ("output_text", "refusal"):
                     blocks.append({"type": "text", "text": content.get("text", content.get("refusal", ""))})
+        elif item["type"] == "custom_tool_call":  # freeform: apply_patch
+            blocks.append({"type": "tool_use", "id": item["call_id"],
+                           "name": item["name"], "input": {"patch": item.get("input", "")}})
         elif item["type"] == "function_call":
             try:
                 arguments = json.loads(item["arguments"])
@@ -126,9 +133,10 @@ def call_api(model, system, messages, cache):
             "instructions": "\n\n".join(b["text"] for b in system),
             "input": response_input(messages), "store": False, "stream": True,
             "include": ["reasoning.encrypted_content"],
-            "tools": [{"type": "function", "name": tool["name"],
+            "tools": [tool if tool.get("type") == "custom" else
+                      {"type": "function", "name": tool["name"],
                        "parameters": tool["input_schema"], "strict": False}
-                      for tool in (BASH_TOOL, VIEW_IMAGE_TOOL)]}
+                      for tool in model_tools([APPLY_PATCH_TOOL])]}
     started = time.monotonic()
     with Activity("waiting for Codex", META):
         response = normalize(post(body))

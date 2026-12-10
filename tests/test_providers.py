@@ -92,6 +92,31 @@ class AgentIntegration(unittest.TestCase):
         self.assertEqual(len(loaded.nodes), original_nodes + 1)
         self.assertEqual(len(sessions.turn_tree(loaded)[1]), 3)
 
+    def test_codex_apply_patch_is_a_freeform_tool(self):
+        # (with the enable-edit-tool tweak)
+        (self.root / "f.txt").write_text("old\n")
+        patch_text = f"*** Begin Patch\n*** Update File: {self.root}/f.txt\n-old\n+new\n*** End Patch\n"
+        call = {"type": "custom_tool_call", "id": "ctc_1", "call_id": "call_p",
+                "name": "apply_patch", "input": patch_text, "status": "completed"}
+        requests = []
+        outputs = iter([response([call]), response([text_item('done')])])
+        def transport(request, **kwargs):
+            requests.append(json.loads(request.data))
+            return WireResponse(next(outputs))
+        session = sessions.Session.new()
+        session.provider, session.model = 'codex', codex.DEFAULT_MODEL
+        session.messages.append({"role": "user", "content": "edit"})
+        with patch.object(codex, 'credentials', return_value=('token', 'account', True)), \
+                patch.object(codex.urllib.request, 'urlopen', side_effect=transport), \
+                patch.object(tools, 'EDIT_TOOL_ON', True):
+            run_turn([{"type": "text", "text": "system"}], session, AutoCacheState('Codex'), codex)
+        self.assertEqual((self.root / "f.txt").read_text(), "new\n")
+        tool = next(t for t in requests[0]['tools'] if t['name'] == 'apply_patch')
+        self.assertEqual((tool['type'], tool['format']['syntax']), ('custom', 'lark'))
+        self.assertEqual(requests[1]['input'][1:], [call, {
+            "type": "custom_tool_call_output", "call_id": "call_p",
+            "output": f"Success. Updated the following files:\nM {self.root}/f.txt"}])
+
     def test_anthropic_still_runs_tools_and_preserves_cache(self):
         outputs = [
             {"content": [{"type": "tool_use", "id": "t1", "name": "bash", "input": {"command": "printf 'claude works'"}}], "stop_reason": "tool_use"},

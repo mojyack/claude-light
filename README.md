@@ -6,7 +6,8 @@ runs its own agent loop directly against the Anthropic Messages API, OpenAI
 Responses API, Antigravity's Gemini API or a muse.ai side chat, without
 launching Claude Code, Codex or agy for inference.
 
-- Two tools: `bash` (foreground or background) and `view_image`
+- Two tools: `bash` (foreground or background) and `view_image`; a file
+  edit tool in each model's trained format with the `enable-edit-tool` tweak
 - Near-empty system prompt (the provider's identity line and the working directory),
   no permission prompts, no CLAUDE.md/skills/plugins
 - Claude prompt caching with idle keep-alive; Codex / Antigravity automatic caching; Muse server-side context; background job output wakes the model as `[event]` messages
@@ -52,7 +53,7 @@ change provider.
 manage caching automatically and send no idle keep-alive requests.
 
 `--sandbox` runs the model's commands (background jobs and everything they
-start included) with the whole filesystem read-only: no writing,
+start included) and edits with the whole filesystem read-only: no writing,
 truncating, creating, deleting, renaming or linking. Each `--allow-write
 PATH` (repeatable, implies `--sandbox`) opens a directory and everything
 under it, or a single file such as `/dev/null`; nothing is open by default,
@@ -66,16 +67,28 @@ outside the sandbox (a `systemd --user` unit, a docker socket) to write for
 it, and inside an allowed directory anything can still be deleted.
 
 `--tweaks LIST` (or `$CLAUDE_LIGHT_TWEAKS`, which `--tweaks` replaces)
-turns on optional changes to how the model's commands behave, as
-comma-separated names, some with `=VALUE`. They work through shims put
-first in the commands' PATH; like the sandbox they guard against accidents
-(the real command can still be run by its full path), and the system
-prompt does not mention them: a refusal says what to do instead.
+turns on optional changes that make some models do better, as
+comma-separated names, some with `=VALUE`. All are off by default;
+[docs/model-tune.md](docs/model-tune.md) says which to turn on for which
+model, with the measurements.
 - `forbid-big-search[=DIR:DIR...]`: `find` and `grep -r` refuse to search
   any of the directories themselves (subdirectories are fine), so that a
   search of the whole disk does not run until the timeout; `find` is let
   through with `-maxdepth`. Default: `/:/usr:/home:/var:/opt:/nix:~`; a
-  value replaces it. Directories that do not exist are ignored.
+  value replaces it. Directories that do not exist are ignored. This works
+  through shims put first in the commands' PATH; like the sandbox it
+  guards against accidents (the real command can still be run by its full
+  path), and the system prompt does not mention it: a refusal says what to
+  do instead.
+- `enable-edit-tool`: a file edit tool in the format the provider's models
+  were trained on: Anthropic's text editor (Claude), `apply_patch`
+  (Codex), the Gemini CLI's `replace` and `write_file` (Antigravity), an
+  `edit` command with SEARCH/REPLACE blocks described in the tool protocol
+  (Muse). An edit changes nothing unless its old text is found exactly
+  (a text editor or `replace` edit: exactly once, or the expected number of
+  times), and a miss says where something close is. Edits are shown as a
+  diff. The system prompt does not push the tool, so the model still uses
+  `sed -i` or a script where one command does more.
 
 A reply the API refuses (`refusal`, or a provider's safety filter) or cuts
 off (`max_tokens`, context window) ends the turn with a `[stopped]`
@@ -93,6 +106,8 @@ each conversation on its server, so it works differently:
   again after Muse compacts).
 - Muse cannot call client tools, so it writes `<bash>` / `<view_image>` tags
   and gets `<result>` tags back. Its own tools run on its VM, not here.
+  With `enable-edit-tool` it edits files with an `edit` command
+  (SEARCH/REPLACE blocks on stdin) put first in the commands' PATH.
 - Turns cannot be taken back on the server: after `/goto` (or resuming a
   branch the side chat has moved past) the conversation is replayed into a
   new side chat. Ctrl-C cancels Muse's reply and stays in the same side chat.
@@ -174,7 +189,9 @@ symlinking the executable onto `PATH` still works.
 - `claude_light/cli.py`: CLI, REPL and slash commands
 - `claude_light/agent.py`: shared agent loop and tool dispatch
 - `claude_light/terminal.py`: terminal rendering and readline editing
-- `claude_light/tools.py`: shell jobs and image tool
+- `claude_light/tools.py`: tool schemas, shell jobs and image tool
+- `claude_light/tweaks.py`, `shim.py`: tweaks and the command shims enforcing some
+- `claude_light/edit.py`: file edits of `enable-edit-tool` (trained formats, `edit` command)
 - `claude_light/sandbox.py`: Landlock sandbox for commands (`--sandbox`)
 - `claude_light/messages.py`, `sessions.py`: conversation blocks and session trees
 - `claude_light/cache.py`: cache tracking and status

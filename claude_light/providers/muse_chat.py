@@ -12,6 +12,8 @@ since turns cannot really be taken back on the server.
 
 Muse cannot call client tools, so bash and view_image are a text
 protocol: Muse writes tags, claude-light runs them and sends <result>s.
+With the enable-edit-tool tweak, edits go through the edit command
+(edit.main) in bash.
 """
 import itertools
 import os
@@ -21,6 +23,7 @@ import uuid
 
 from . import muse_gateway
 from .base import ApiError, combined, split_effort
+from .. import tools
 from ..messages import as_blocks
 from ..terminal import Activity, META
 
@@ -43,6 +46,7 @@ CAPS = ["hotel_results", "chat_cancel", "delta_stream", "custom_reactions",
 TURN_TIMEOUT = 3600  # seconds; Ctrl-C cancels sooner
 LOCAL_ID = "muse-"  # tool_use ids: muse-<seq>-<n>
 REPORTS_CACHE = False  # Muse's [usage] has no cache figures
+EDIT_COMMAND = True  # edit tool: the edit command (EDIT_HELP), not a client tool
 
 PROTOCOL = """\
 [claude-light]
@@ -66,10 +70,27 @@ as [event] messages.
 <view_image path="PATH"/>
 Shows you the image at PATH.
 
-To call tools, write their tags as plain text (not in a code block) and end \
+{edit}To call tools, write their tags as plain text (not in a code block) and end \
 your message there. The reply brings the results as \
 <result tool="NAME" error="true|false">...</result>, in order. A message with \
 no tags ends your turn and is shown to the user."""
+
+# The edit command (edit.main), in TOOLS with the enable-edit-tool tweak.
+EDIT_HELP = """\
+To change part of a file, use the edit command (better than sed -i or a \
+script: it fails, changing nothing, unless each SEARCH matches exactly once):
+<bash>
+edit FILE <<'END_EDIT'
+<<<<<<< SEARCH
+exact current lines
+=======
+new lines
+>>>>>>> REPLACE
+END_EDIT
+</bash>
+Several blocks apply in order; an empty SEARCH on a missing FILE creates it.
+
+"""
 
 TAG_RE = re.compile(r"<bash\b([^>]*)>(.*?)</bash>"
                     r"|<view_image\b([^>]*?)/?>(?:\s*</view_image>)?", re.S)
@@ -436,7 +457,8 @@ def replay(history, names):
 
 
 def protocol(system):
-    return "\n\n".join([PROTOCOL] + [b["text"] for b in system] + [TOOLS])
+    tools_text = TOOLS.format(edit=EDIT_HELP if tools.EDIT_TOOL_ON else "")
+    return "\n\n".join([PROTOCOL] + [b["text"] for b in system] + [tools_text])
 
 
 def parse(raw, seq):
