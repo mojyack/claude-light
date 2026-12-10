@@ -10,11 +10,13 @@ import sys
 
 
 def real_command(name):
-    """The command's path in PATH, skipping the shim directory."""
-    shims = os.environ.get("CLAUDE_LIGHT_SHIMS")
+    """The command's path in PATH, skipping shim directories: this
+    claude-light's and those of any claude-light it runs under (each
+    would find the other's shim as the real command, and loop)."""
+    shims = set(filter(None, os.environ.get("CLAUDE_LIGHT_SHIMS", "").split(os.pathsep)))
     for d in os.environ.get("PATH", "").split(os.pathsep):
         d = d or "."
-        if shims and os.path.realpath(d) == shims:
+        if os.path.realpath(d) in shims:
             continue
         path = os.path.join(d, name)
         if os.path.isfile(path) and os.access(path, os.X_OK):

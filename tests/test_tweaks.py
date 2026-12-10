@@ -121,6 +121,18 @@ class ShimTests(unittest.TestCase):
                 out, _ = self.run_in(command + " 2>&1")
                 self.assertTrue(out.endswith(expected), out)
 
+    def test_under_another_claude_light(self):
+        # The outer claude-light's shims are in PATH (and in
+        # CLAUDE_LIGHT_SHIMS) too; each shim used to find the other's as
+        # the real command and exec it, forever.
+        outer = self.root / "outer"
+        tweaks.install(tweaks.parse(f"forbid-big-search={self.root}/big"), outer)
+        shims = os.pathsep.join(filter(None, [str(outer), os.environ.get("CLAUDE_LIGHT_SHIMS")]))
+        env = {"PATH": f"{outer}{os.pathsep}{os.environ['PATH']}", "CLAUDE_LIGHT_SHIMS": shims}
+        with patch.dict(os.environ, env):
+            out, is_error = self.run_in("find big/sub -name file")
+        self.assertEqual((out, is_error), ("big/sub/file\n", False))
+
     def test_cli_installs_the_shims(self):
         argv = ["claude-light", "-T", f"forbid-big-search={self.root}/big", "--models"]
         with patch("sys.argv", argv), patch.dict(os.environ, {"CLAUDE_LIGHT_TWEAKS": "nope"}), \
