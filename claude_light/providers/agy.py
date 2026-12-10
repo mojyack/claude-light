@@ -33,9 +33,11 @@ _models = None
 
 def request(method, body, stream=False, timeout=30):
     """POST to the Cloud Code Assist API; refreshes the token once on 401."""
+    rejected = None
     for attempt in range(2):
+        token = access_token(rejected=rejected)
         req = urllib.request.Request(API + method, data=json.dumps(body).encode(), headers={
-            "Authorization": f"Bearer {access_token(force_refresh=bool(attempt))}",
+            "Authorization": f"Bearer {token}",
             "Content-Type": "application/json", "User-Agent": USER_AGENT,
             **({"Accept": "text/event-stream"} if stream else {})})
         try:
@@ -43,6 +45,7 @@ def request(method, body, stream=False, timeout=30):
         except urllib.error.HTTPError as e:
             detail = e.read().decode("utf-8", "replace")
             if e.code == 401 and not attempt:
+                rejected = token
                 continue
             try:
                 detail = json.loads(detail)["error"]["message"]

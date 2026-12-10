@@ -1,11 +1,12 @@
 """Anthropic OAuth, Messages API, and explicit prompt caching."""
 import json
 import os
+import tempfile
 import time
 import urllib.request
 import urllib.error
 from pathlib import Path
-from .base import ApiError, combined, resolve as _resolve
+from .base import ApiError, combined, file_lock, resolve as _resolve
 from ..cache import with_cache_markers
 from ..messages import merge_roles, usage_counts
 from ..tools import TEXT_EDITOR_TOOL, model_tools
@@ -27,6 +28,8 @@ def resolve(model):
 # Same lookup as Claude Code: $CLAUDE_CONFIG_DIR if set, else ~/.claude.
 CONFIG_DIR = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude").expanduser()
 CREDS_FILE = CONFIG_DIR / ".credentials.json"
+# Separate from the credentials file, which is replaced on every refresh.
+LOCK_FILE = CONFIG_DIR / ".claude-light-credentials.lock"
 CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
 TOKEN_URL = "https://platform.claude.com/v1/oauth/token"
 API_URL = "https://api.anthropic.com/v1/messages"
@@ -39,29 +42,68 @@ IDENTITY = "You are Claude Code, Anthropic's official CLI for Claude."
 USER_AGENT = "claude-cli/2.1.337 (external, cli)"
 
 
+def read_oauth():
+    try:
+        creds = json.loads(CREDS_FILE.read_text())
+        return creds, creds["claudeAiOauth"]
+    except (OSError, ValueError, KeyError) as e:
+        raise ApiError(401, f"cannot load Claude credentials from {CREDS_FILE}; log in with `claude`") from e
+
+
+def fresh(oauth):
+    return oauth["expiresAt"] / 1000 > time.time() + 60
+
+
+def write_creds(creds):
+    """Replace atomically so concurrent readers never see a partial file;
+    the temporary file is private from creation."""
+    fd, temporary = tempfile.mkstemp(prefix=".credentials-", dir=CREDS_FILE.parent)
+    try:
+        with os.fdopen(fd, "w") as output:
+            json.dump(creds, output)
+        os.replace(temporary, CREDS_FILE)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
 def load_token():
-    creds = json.loads(CREDS_FILE.read_text())
-    oauth = creds["claudeAiOauth"]
-    if oauth["expiresAt"] / 1000 > time.time() + 60:
+    creds, oauth = read_oauth()
+    if fresh(oauth):
         return oauth["accessToken"]
-    # Refresh.
-    body = json.dumps({
-        "grant_type": "refresh_token",
-        "refresh_token": oauth["refreshToken"],
-        "client_id": CLIENT_ID,
-    }).encode()
-    req = urllib.request.Request(
-        TOKEN_URL, data=body,
-        headers={"Content-Type": "application/json", "User-Agent": USER_AGENT},
-    )
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        data = json.loads(resp.read())
-    oauth["accessToken"] = data["access_token"]
-    if data.get("refresh_token"):
-        oauth["refreshToken"] = data["refresh_token"]
-    oauth["expiresAt"] = int((time.time() + data.get("expires_in", 3600)) * 1000)
-    CREDS_FILE.write_text(json.dumps(creds))
-    return oauth["accessToken"]
+    with file_lock(LOCK_FILE):
+        creds, oauth = read_oauth()
+        if fresh(oauth):
+            return oauth["accessToken"]
+        sent = oauth["refreshToken"]
+        body = json.dumps({
+            "grant_type": "refresh_token",
+            "refresh_token": sent,
+            "client_id": CLIENT_ID,
+        }).encode()
+        req = urllib.request.Request(
+            TOKEN_URL, data=body,
+            headers={"Content-Type": "application/json", "User-Agent": USER_AGENT},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                data = json.loads(resp.read())
+        except urllib.error.HTTPError as e:
+            # Claude Code itself does not take our lock and may have
+            # rotated the refresh token meanwhile; use what it stored.
+            creds, oauth = read_oauth()
+            if oauth["refreshToken"] != sent and fresh(oauth):
+                return oauth["accessToken"]
+            # 401 whatever the endpoint answered (invalid_grant is a 400):
+            # run_turn takes a 400 for a rejected image.
+            detail = e.read().decode("utf-8", "replace")[:300]
+            raise ApiError(401, f"Claude token refresh failed: HTTP {e.code} {detail};"
+                           " log in with `claude`") from e
+        oauth["accessToken"] = data["access_token"]
+        if data.get("refresh_token"):
+            oauth["refreshToken"] = data["refresh_token"]
+        oauth["expiresAt"] = int((time.time() + data.get("expires_in", 3600)) * 1000)
+        write_creds(creds)
+        return oauth["accessToken"]
 
 
 def post(body):

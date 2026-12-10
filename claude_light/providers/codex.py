@@ -79,8 +79,9 @@ def response_input(messages):
 
 
 def post(body):
+    rejected = None
     for attempt in range(2):
-        token, account, chatgpt = credentials(force_refresh=bool(attempt))
+        token, account, chatgpt = credentials(rejected=rejected)
         headers = {"Content-Type": "application/json", "Accept": "text/event-stream",
                    "Authorization": f"Bearer {token}", "originator": "claude-light"}
         if account:
@@ -92,6 +93,7 @@ def post(body):
                 return read_response(response)
         except urllib.error.HTTPError as e:
             if e.code == 401 and chatgpt and attempt == 0:
+                rejected = token
                 continue
             raise ApiError(e.code, e.read().decode("utf-8", "replace")[:500]) from e
 

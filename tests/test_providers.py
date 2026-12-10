@@ -381,7 +381,7 @@ class TransportTests(unittest.TestCase):
         error = urllib.error.HTTPError('url', 401, 'unauthorized', {}, io.BytesIO(b'failure'))
         with patch.object(codex, 'credentials', return_value=('fake', 'account', True)) as auth, patch.object(codex.urllib.request, 'urlopen', side_effect=[error, WireResponse(response([]))]):
             codex.post({})
-        self.assertEqual([call.kwargs for call in auth.call_args_list], [{'force_refresh': False}, {'force_refresh': True}])
+        self.assertEqual([call.kwargs for call in auth.call_args_list], [{'rejected': None}, {'rejected': 'fake'}])
 
     def test_api_key_does_not_refresh(self):
         error = urllib.error.HTTPError('url', 401, 'unauthorized', {}, io.BytesIO(b'failure'))
@@ -556,7 +556,7 @@ class AgyTests(unittest.TestCase):
         error = urllib.error.HTTPError('url', 401, 'unauthorized', {}, io.BytesIO(b'{}'))
         with patch.object(agy.urllib.request, 'urlopen', side_effect=[error, WireResponse({"cloudaicompanionProject": "p"}, sse=False)]):
             self.assertEqual(agy.authenticate(), 'p')
-        self.assertEqual([c.kwargs for c in self.token.call_args_list], [{'force_refresh': False}, {'force_refresh': True}])
+        self.assertEqual([c.kwargs for c in self.token.call_args_list], [{'rejected': None}, {'rejected': 'token'}])
 
     def test_interrupted_call_and_cli(self):
         messages = [{"role": "assistant", "content": agy.normalize(

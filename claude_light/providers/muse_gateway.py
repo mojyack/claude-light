@@ -22,7 +22,7 @@ import urllib.request
 import uuid
 from pathlib import Path
 
-from .base import ApiError
+from .base import ApiError, file_lock
 
 ORIGIN = "https://muse.ai"
 GATEWAY_URL = "wss://hatch.metaaivm.com/v1/noise"
@@ -86,6 +86,23 @@ def gateway_init(state, force=False):
     cached = state.get("gateway")
     if not force and cached and cached.get("expires", 0) > time.time() + 300:
         return cached["init"]
+    rejected = cached and cached["init"]
+    path = state_path()
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # Saving writes back the whole state, cookies included: re-read it under
+    # the lock so cookies another session stored are kept, and use the
+    # tokens it fetched unless they are the ones that were refused.
+    with file_lock(path.with_name("muse.lock")):
+        state.clear()
+        state.update(load_state())
+        cached = state.get("gateway")
+        if cached and cached.get("expires", 0) > time.time() + 300 \
+                and not (force and cached["init"] == rejected):
+            return cached["init"]
+        return fetch_gateway_init(state)
+
+
+def fetch_gateway_init(state):
     cookies = state.get("cookies") or {}
     if "hatch_sess" not in cookies:
         raise ValueError(f"not logged in to Muse; {LOGIN_HINT}")

@@ -12,7 +12,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from .base import ApiError
+from .base import ApiError, file_lock
 
 # agy's installed-app OAuth client. Its secret ships in the agy binary
 # (installed-app secrets are not confidential) but is not copied here: it is
@@ -67,7 +67,9 @@ def refresh(refresh_token):
                 wrong_secret = False
             if wrong_secret:
                 continue
-            raise ApiError(e.code, f"Antigravity token refresh failed; {LOGIN_HINT}") from e
+            # 401 whatever the endpoint answered (invalid_grant is a 400):
+            # run_turn takes a 400 for a rejected image.
+            raise ApiError(401, f"Antigravity token refresh failed: HTTP {e.code}; {LOGIN_HINT}") from e
         _known_secret = secret
         return refreshed
     raise ValueError("no client secret was accepted for agy's OAuth client; set AGY_CLIENT_SECRET")
@@ -81,37 +83,53 @@ def expiry_time(text):
         return 0
 
 
-def access_token(force_refresh=False):
-    """Return a valid access token; refreshed tokens are written back for agy too.
-    Never print credentials."""
-    path = token_path()
+def read_token(path):
     try:
         data = json.loads(path.read_text())
-        token = data["token"]
+        return data, data["token"]
     except (OSError, ValueError, KeyError, TypeError) as e:
         raise ValueError(f"cannot load Antigravity credentials from {path}; {LOGIN_HINT}") from e
-    if not force_refresh and token.get("access_token") \
-            and expiry_time(token.get("expiry")) > time.time() + 60:
+
+
+def usable(token, rejected):
+    """Unexpired and not the token the API just refused."""
+    return bool(token.get("access_token")) and token["access_token"] != rejected \
+        and expiry_time(token.get("expiry")) > time.time() + 60
+
+
+def access_token(rejected=None):
+    """Return a valid access token; `rejected` is one the API refused, which
+    forces a refresh. Refreshed tokens are written back for agy too.
+    Never print credentials."""
+    path = token_path()
+    data, token = read_token(path)
+    if usable(token, rejected):
         return token["access_token"]
-    if not token.get("refresh_token"):
-        raise ValueError(f"Antigravity token expired; {LOGIN_HINT}")
-    refreshed = refresh(token["refresh_token"])
-    if not refreshed.get("access_token"):
-        raise ValueError(f"Antigravity refresh returned no access token; {LOGIN_HINT}")
-    expires_in = int(refreshed.get("expires_in") or 3599)
-    token["access_token"] = refreshed["access_token"]
-    if refreshed.get("refresh_token"):
-        token["refresh_token"] = refreshed["refresh_token"]
-    token["expires_in"] = expires_in
-    # Same shape as agy's own file (Go parses RFC 3339 with an offset).
-    token["expiry"] = (datetime.now(timezone.utc).astimezone()
-                       + timedelta(seconds=expires_in)).isoformat()
-    # Replace atomically; temporary credentials are private from creation.
-    fd, temporary = tempfile.mkstemp(prefix=".token-", dir=path.parent)
-    try:
-        with os.fdopen(fd, "w") as output:
-            json.dump(data, output)
-        os.replace(temporary, path)
-    finally:
-        Path(temporary).unlink(missing_ok=True)
-    return token["access_token"]
+    # Google does not normally rotate refresh tokens, but parallel sessions
+    # would still all refresh; see file_lock.
+    with file_lock(path.parent / ".claude-light-token.lock"):
+        data, token = read_token(path)
+        if usable(token, rejected):
+            return token["access_token"]
+        if not token.get("refresh_token"):
+            raise ValueError(f"Antigravity token expired; {LOGIN_HINT}")
+        refreshed = refresh(token["refresh_token"])
+        if not refreshed.get("access_token"):
+            raise ValueError(f"Antigravity refresh returned no access token; {LOGIN_HINT}")
+        expires_in = int(refreshed.get("expires_in") or 3599)
+        token["access_token"] = refreshed["access_token"]
+        if refreshed.get("refresh_token"):
+            token["refresh_token"] = refreshed["refresh_token"]
+        token["expires_in"] = expires_in
+        # Same shape as agy's own file (Go parses RFC 3339 with an offset).
+        token["expiry"] = (datetime.now(timezone.utc).astimezone()
+                           + timedelta(seconds=expires_in)).isoformat()
+        # Replace atomically; temporary credentials are private from creation.
+        fd, temporary = tempfile.mkstemp(prefix=".token-", dir=path.parent)
+        try:
+            with os.fdopen(fd, "w") as output:
+                json.dump(data, output)
+            os.replace(temporary, path)
+        finally:
+            Path(temporary).unlink(missing_ok=True)
+        return token["access_token"]
