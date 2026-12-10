@@ -13,6 +13,8 @@ launching Claude Code, Codex or agy for inference.
 - Claude prompt caching with idle keep-alive; Codex / Antigravity automatic caching; Muse server-side context; background job output wakes the model as `[event]` messages
 - Sessions saved outside the project and resumable, as a tree you can rewind and branch
 - Optional sandbox (Linux Landlock) that keeps commands from writing outside the paths you allow
+- In tmux, the window is named after the provider (`claude`, `codex`, ...)
+  while claude-light runs; the old name comes back at exit
 
 ## Usage
 
@@ -188,7 +190,7 @@ symlinking the executable onto `PATH` still works.
 - `claude-light`: executable entry point
 - `claude_light/cli.py`: CLI, REPL and slash commands
 - `claude_light/agent.py`: shared agent loop and tool dispatch
-- `claude_light/terminal.py`: terminal rendering and readline editing
+- `claude_light/terminal.py`: terminal rendering, readline editing and tmux window name
 - `claude_light/tools.py`: tool schemas, shell jobs and image tool
 - `claude_light/tweaks.py`, `shim.py`: tweaks and the command shims enforcing some
 - `claude_light/edit.py`: file edits of `enable-edit-tool` (trained formats, `edit` command)

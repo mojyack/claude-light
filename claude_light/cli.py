@@ -9,7 +9,7 @@ from .messages import add_input, repair
 from .providers import agy, anthropic, codex, muse_chat
 from .providers.base import ApiError
 from .sessions import Session, is_turn_start, turn_tree
-from .terminal import ASK, LineReader, PENDING, PROMPT, META, ERROR, ask, say, color_event
+from .terminal import ASK, LineReader, PENDING, PROMPT, META, ERROR, ask, say, color_event, tmux_window_name
 from .sandbox import Sandbox
 from . import tools, tweaks
 from .tools import JOBS, poll_jobs
@@ -235,6 +235,7 @@ def main():
         provider.resolve(session.model)  # and if the model+effort id is unknown
     except (OSError, ValueError, KeyError, ApiError) as e:
         ap.error(str(e))
+    tmux_window_name(session.provider)
     # Without it the model sometimes guesses (cd ~) and goes looking for
     # the files it was asked about.
     system = [{"type": "text", "text": provider.IDENTITY},

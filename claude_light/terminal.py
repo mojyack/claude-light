@@ -307,3 +307,41 @@ class LineReader:
         self.reshow(text if rc == 0 else typed)
 
 
+
+
+def tmux_window_name(name):
+    """Name the tmux window this runs in `name`, until exit.
+
+    Only from a terminal: a claude-light run by another's bash tool
+    (stdin at /dev/null) leaves the user's window alone. The old name and
+    automatic-rename setting are put back at exit."""
+    pane = os.environ.get("TMUX_PANE")
+    if not pane or not os.environ.get("TMUX") or not sys.stdin.isatty():
+        return
+
+    def tmux(*args):
+        return subprocess.run(["tmux", *args], stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True)
+
+    try:
+        old = tmux("display-message", "-p", "-t", pane, "#{window_name}")
+        # Window-local value only: empty when it is inherited.
+        auto = tmux("show-options", "-wqv", "-t", pane, "automatic-rename")
+        if old.returncode or tmux("rename-window", "-t", pane, name).returncode:
+            return
+    except OSError:  # no tmux binary
+        return
+    old_name, old_auto = old.stdout.rstrip("\n"), auto.stdout.strip()
+
+    def restore():
+        try:
+            tmux("rename-window", "-t", pane, old_name)
+            # rename-window turned automatic-rename off for the window.
+            if old_auto:
+                tmux("set-option", "-w", "-t", pane, "automatic-rename", old_auto)
+            else:
+                tmux("set-option", "-wu", "-t", pane, "automatic-rename")
+        except OSError:
+            pass
+
+    atexit.register(restore)
