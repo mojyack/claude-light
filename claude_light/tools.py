@@ -105,19 +105,53 @@ _last_wake = -EVENT_MIN_INTERVAL
 
 # Per-process directory for command output, under $TMPDIR or /tmp. A log
 # whose output was shown only in part is kept (the model was told where it
-# is) until the directory is removed at exit.
+# is) until the directory is removed at exit. The shims live in it too.
 _log_dir = None
 
 
 # The sandbox.Sandbox the model's commands run in (--sandbox), or None.
 SANDBOX = None
 
+# Directory of the shims put first in the commands' PATH (see tweaks.py),
+# or None.
+SHIM_DIR = None
 
-def new_log():
+
+def tmp_dir():
     global _log_dir
     if _log_dir is None:
         _log_dir = Path(tempfile.mkdtemp(prefix="claude-light-"))
-    return _log_dir / f"{time.strftime('%Y%m%d-%H%M%S')}-{time.monotonic_ns()}.log"
+    return _log_dir
+
+
+def new_log():
+    return tmp_dir() / f"{time.strftime('%Y%m%d-%H%M%S')}-{time.monotonic_ns()}.log"
+
+
+def install_tweaks(tweaks):
+    """Set up the shims enforcing the tweaks (tweaks.parse) for all
+    commands from now on."""
+    global SHIM_DIR
+    from . import tweaks as tweaks_mod
+    bin_dir = tmp_dir() / "bin"
+    SHIM_DIR = str(bin_dir.resolve()) if tweaks_mod.install(tweaks, bin_dir) else None
+
+
+# The command goes to bash in the environment, not in its arguments: there
+# it would be in the command line of the shell (and of its subshells), and
+# "pgrep -f pattern" or "pkill -f pattern" would match the shell running
+# it. The variable is unset before the command runs.
+BASH_ARGS = ["bash", "-c", 'eval "unset CLAUDE_LIGHT_COMMAND;$CLAUDE_LIGHT_COMMAND"']
+
+
+def command_env(command):
+    env = dict(os.environ, CLAUDE_LIGHT_COMMAND=command)
+    env.pop("CLAUDE_LIGHT_TWEAKS", None)
+    env.pop("CLAUDE_LIGHT_SHIMS", None)
+    if SHIM_DIR:
+        env["CLAUDE_LIGHT_SHIMS"] = SHIM_DIR
+        env["PATH"] = SHIM_DIR + os.pathsep + env.get("PATH", "")
+    return env
 
 
 def start_command(command):
@@ -130,7 +164,7 @@ def start_command(command):
     log = new_log()
     with open(log, "wb") as f:
         p = subprocess.Popen(
-            ["bash", "-c", command], stdin=subprocess.DEVNULL,
+            BASH_ARGS, env=command_env(command), stdin=subprocess.DEVNULL,
             stdout=f, stderr=subprocess.STDOUT, start_new_session=True,
             preexec_fn=SANDBOX.enter if SANDBOX else None,
         )

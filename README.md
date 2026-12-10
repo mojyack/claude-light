@@ -32,11 +32,13 @@ claude-light --sandbox                # commands cannot write anywhere
 claude-light --allow-write . --allow-write /tmp --allow-write /dev/null   # ...except here
 claude-light -c                       # resume the latest session in this directory
 claude-light -r 20261207-013000       # resume a specific session
+claude-light -T forbid-big-search     # find / grep -r refuse to search / , $HOME, ...
 ```
 
 Every option has a one-letter form: `-p` `--provider`, `-m` `--model`,
 `-l` `--models`, `-t` `--cache-ttl`, `-a` `--append-system-prompt`,
-`-s` `--sandbox`, `-w` `--allow-write`, `-c` `--continue`, `-r` `--resume`
+`-s` `--sandbox`, `-w` `--allow-write`, `-T` `--tweaks`, `-c` `--continue`,
+`-r` `--resume`
 (e.g. `claude-light -p codex -m gpt-6.1-terra-high -w . "..."`).
 
 Sessions are saved per working directory under
@@ -62,6 +64,18 @@ no root needed) and fails to start without it. It is a guard against
 accidents, not a security boundary: a command can still ask a process
 outside the sandbox (a `systemd --user` unit, a docker socket) to write for
 it, and inside an allowed directory anything can still be deleted.
+
+`--tweaks LIST` (or `$CLAUDE_LIGHT_TWEAKS`, which `--tweaks` replaces)
+turns on optional changes to how the model's commands behave, as
+comma-separated names, some with `=VALUE`. They work through shims put
+first in the commands' PATH; like the sandbox they guard against accidents
+(the real command can still be run by its full path), and the system
+prompt does not mention them: a refusal says what to do instead.
+- `forbid-big-search[=DIR:DIR...]`: `find` and `grep -r` refuse to search
+  any of the directories themselves (subdirectories are fine), so that a
+  search of the whole disk does not run until the timeout; `find` is let
+  through with `-maxdepth`. Default: `/:/usr:/home:/var:/opt:/nix:~`; a
+  value replaces it. Directories that do not exist are ignored.
 
 A reply the API refuses (`refusal`, or a provider's safety filter) or cuts
 off (`max_tokens`, context window) ends the turn with a `[stopped]`

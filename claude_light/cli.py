@@ -11,7 +11,7 @@ from .providers.base import ApiError
 from .sessions import Session, is_turn_start, turn_tree
 from .terminal import ASK, LineReader, PENDING, PROMPT, META, ERROR, ask, say, color_event
 from .sandbox import Sandbox
-from . import tools
+from . import tools, tweaks
 from .tools import JOBS, poll_jobs
 
 PROVIDERS = {"claude": anthropic, "codex": codex, "agy": agy, "muse-chat": muse_chat}
@@ -178,6 +178,9 @@ def main():
                     help="run the model's commands with a read-only filesystem (Linux Landlock); open paths with --allow-write")
     ap.add_argument("-w", "--allow-write", action="append", default=[], metavar="PATH",
                     help="let sandboxed commands write under PATH (a directory, or a single file such as /dev/null); repeatable; implies --sandbox")
+    ap.add_argument("-T", "--tweaks", metavar="LIST",
+                    help="change how the model's commands behave: comma-separated tweaks, some with =VALUE"
+                         " (known: " + ", ".join(tweaks.TWEAKS) + "); overrides $CLAUDE_LIGHT_TWEAKS")
     g = ap.add_mutually_exclusive_group()
     g.add_argument("-c", "--continue", dest="cont", action="store_true",
                    help="resume the most recent session of this directory")
@@ -197,6 +200,12 @@ def main():
             sandbox = Sandbox(args.allow_write)
         except OSError as e:
             ap.error(f"sandbox: {e}")
+
+    try:
+        tweak_values = tweaks.parse(os.environ.get("CLAUDE_LIGHT_TWEAKS", "")
+                                    if args.tweaks is None else args.tweaks)
+    except ValueError as e:
+        ap.error(f"tweaks: {e}")
 
     if args.models and not (args.cont or args.resume):
         for model_id in models_or_error(PROVIDERS[args.provider or "claude"]):
@@ -235,6 +244,9 @@ def main():
         system.append({"type": "text", "text": sandbox.describe()})
         say("[sandbox: commands can write to "
             + (", ".join(sandbox.paths) if sandbox.paths else "nothing") + "]", META)
+    if tweak_values:
+        tools.install_tweaks(tweak_values)
+        say(f"[tweaks: {tweaks.describe(tweak_values)}]", META)
     extra = (args.append_system_prompt or "").strip()
     if extra:  # the API rejects empty text blocks
         system.append({"type": "text", "text": extra})
