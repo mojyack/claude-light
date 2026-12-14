@@ -129,12 +129,14 @@ class ShimTests(unittest.TestCase):
 
     def test_with_a_tweak_without_value(self):
         # Its value (True) is embedded in the shims with the rest.
-        tools.install_shims(tweaks.parse(f"forbid-big-search={self.root}/big,enable-edit-tool"))
-        out, is_error = self.run_in("grep -r needle big 2>&1")
-        self.assertTrue(is_error)
-        self.assertIn("refusing to search", out)
-        self.assertNotIn("Error", out)
-        self.assertTrue(self.run_in("grep -r needle big/sub")[0].endswith("needle\n"))
+        for name in ("enable-edit-tool", "enable-web-search"):
+            with self.subTest(tweak=name):
+                tools.install_shims(tweaks.parse(f"forbid-big-search={self.root}/big,{name}"))
+                out, is_error = self.run_in("grep -r needle big 2>&1")
+                self.assertTrue(is_error)
+                self.assertIn("refusing to search", out)
+                self.assertNotIn("Error", out)
+                self.assertTrue(self.run_in("grep -r needle big/sub")[0].endswith("needle\n"))
 
     def test_under_another_claude_light(self):
         # The outer claude-light's shims are in PATH (and in

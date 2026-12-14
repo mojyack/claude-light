@@ -36,12 +36,27 @@ def repair(messages):
 
     Every assistant tool_use must be answered by a tool_result in the
     immediately following user message; missing ones are filled in as
-    "(interrupted by user)" errors.
+    "(interrupted by user)" errors. A web search the API ran
+    (server_tool_use) must have its result in the same reply: a paused
+    reply (pause_turn) may end before it, and if the reply is not
+    continued the search is dropped.
     """
     i = 0
     while i < len(messages):
         m = messages[i]
         if m["role"] == "assistant" and isinstance(m["content"], list):
+            # The continuation of a paused reply is a message of its own,
+            # merged with it for the API (merge_roles).
+            answered, j = set(), i
+            while j < len(messages) and messages[j]["role"] == "assistant":
+                answered |= {b.get("tool_use_id") for b in as_blocks(messages[j]["content"])
+                             if b.get("type") == "web_search_tool_result"}
+                j += 1
+            if any(b.get("type") == "server_tool_use" and b.get("id") not in answered
+                   for b in m["content"]):
+                m["content"] = [b for b in m["content"] if b.get("type") != "server_tool_use"
+                                or b.get("id") in answered] \
+                    or [{"type": "text", "text": "(interrupted by user)"}]
             ids = [b["id"] for b in m["content"] if b.get("type") == "tool_use"]
             if ids:
                 nxt = messages[i + 1] if i + 1 < len(messages) else None

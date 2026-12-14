@@ -38,6 +38,10 @@ def read_response(response):
         return completed_response(decode_json(first + response.read()))
 
     frame = []
+    # Items of response.output_item.done, by output_index: the ChatGPT
+    # backend can leave the output of response.completed empty (it does
+    # when the reply ran a web search).
+    done = {}
 
     def consume():
         if not frame:
@@ -50,8 +54,13 @@ def read_response(response):
         if not isinstance(event, dict):
             raise ApiError(502, "Codex returned an invalid SSE event")
         kind = event.get("type")
+        if kind == "response.output_item.done" and isinstance(event.get("item"), dict):
+            done[event.get("output_index", len(done))] = event["item"]
         if kind == "response.completed":
-            return completed_response(event.get("response"))
+            data = event.get("response")
+            if isinstance(data, dict) and not data.get("output") and done:
+                data = dict(data, output=[done[i] for i in sorted(done)])
+            return completed_response(data)
         if kind in ("error", "response.failed", "response.incomplete"):
             data = event.get("response") or {}
             raise ApiError(502, str(event.get("message") or data.get("error")

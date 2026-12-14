@@ -13,7 +13,8 @@ since turns cannot really be taken back on the server.
 Muse cannot call client tools, so bash and view_image are a text
 protocol: Muse writes tags, claude-light runs them and sends <result>s.
 With the enable-edit-tool tweak, edits go through the edit command
-(edit.main) in bash.
+(edit.main) in bash; with enable-web-search, Muse may use its own tools
+to search the web.
 """
 import itertools
 import os
@@ -58,7 +59,7 @@ TOOLS = """\
 You work on the user's computer through the tools below, which claude-light \
 runs there. Your own tools (muse.exec, files, browser, memory, subagents, ...) \
 run on your VM, not on the user's computer: do not use them unless the user \
-asks you to.
+asks you to.{web}
 
 <bash timeout="SECONDS" background="true|false">
 COMMAND
@@ -74,6 +75,11 @@ Shows you the image at PATH.
 your message there. The reply brings the results as \
 <result tool="NAME" error="true|false">...</result>, in order. A message with \
 no tags ends your turn and is shown to the user."""
+
+# In TOOLS with the enable-web-search tweak: Muse cannot get a client
+# search tool, but has its own (which claude-light does not see run).
+WEB_HELP = """ The exception is the web: search it and read web pages with your own \
+tools whenever that helps."""
 
 # The edit command (edit.main), in TOOLS with the enable-edit-tool tweak.
 EDIT_HELP = """\
@@ -457,7 +463,8 @@ def replay(history, names):
 
 
 def protocol(system):
-    tools_text = TOOLS.format(edit=EDIT_HELP if tools.EDIT_TOOL_ON else "")
+    tools_text = TOOLS.format(edit=EDIT_HELP if tools.EDIT_TOOL_ON else "",
+                              web=WEB_HELP if tools.WEB_SEARCH_ON else "")
     return "\n\n".join([PROTOCOL] + [b["text"] for b in system] + [tools_text])
 
 

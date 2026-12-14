@@ -288,6 +288,7 @@ def main():
         say("[sandbox: commands can write to "
             + (", ".join(sandbox.paths) if sandbox.paths else "nothing") + "]", META)
     tools.EDIT_TOOL_ON = "enable-edit-tool" in tweak_values
+    tools.WEB_SEARCH_ON = "enable-web-search" in tweak_values
     tools.install_shims(tweak_values, tools.EDIT_TOOL_ON and getattr(provider, "EDIT_COMMAND", False))
     if tweak_values:
         say(f"[tweaks: {tweaks.describe(tweak_values)}]", META)

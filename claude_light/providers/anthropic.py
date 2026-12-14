@@ -9,7 +9,7 @@ from pathlib import Path
 from .base import ApiError, combined, file_lock, resolve as _resolve
 from ..cache import with_cache_markers
 from ..messages import merge_roles, usage_counts
-from ..tools import TEXT_EDITOR_TOOL, model_tools
+from ..tools import TEXT_EDITOR_TOOL, WEB_SEARCH_TOOL, model_tools
 from ..terminal import Activity, META, ERROR, say
 
 MODELS = ("claude-opus-5-5", "claude-sonnet-5-5")
@@ -209,7 +209,7 @@ def call_api(model, system, messages, cache):
         "thinking": {"type": "adaptive"},
         "output_config": {"effort": effort},
         "system": system,
-        "tools": model_tools([TEXT_EDITOR_TOOL]),
+        "tools": model_tools([TEXT_EDITOR_TOOL], [WEB_SEARCH_TOOL]),
         "messages": messages,
     }
     started = time.monotonic()

@@ -19,8 +19,13 @@ def with_cache_markers(system, messages, ttl):
     if messages:
         last = messages[-1]
         content = as_blocks(last["content"])
-        if content:
-            content = content[:-1] + [dict(content[-1], cache_control=cc)]
+        # Thinking blocks take no marker; the newest message ends in one
+        # only when it is a paused reply (pause_turn) sent back.
+        marked = [i for i, b in enumerate(content)
+                  if b.get("type") not in ("thinking", "redacted_thinking")]
+        if marked:
+            i = marked[-1]
+            content = content[:i] + [dict(content[i], cache_control=cc)] + content[i + 1:]
             messages = messages[:-1] + [dict(last, content=content)]
     return system, messages
 

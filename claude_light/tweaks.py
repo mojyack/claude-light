@@ -27,6 +27,9 @@ TWEAKS = {
     # Give the model a file edit tool in the format its provider's models
     # were trained on (tools.edit_tools).
     "enable-edit-tool": (None, []),
+    # Give the model a web search tool in the form its provider's models
+    # were trained on (tools.WEB_SEARCH_ON).
+    "enable-web-search": (None, []),
 }
 
 

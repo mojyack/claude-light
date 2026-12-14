@@ -186,6 +186,180 @@ class AgentIntegration(unittest.TestCase):
             return WireResponse(result, sse=False)
         return patch.object(anthropic.urllib.request, 'urlopen', side_effect=transport)
 
+    def test_anthropic_streamed_web_search_is_assembled(self):
+        result = {"type": "web_search_tool_result", "tool_use_id": "s1",
+                  "content": [{"type": "web_search_result", "url": "https://a.example/x",
+                               "title": "A", "encrypted_content": "E"}]}
+        cite = {"type": "web_search_result_location", "url": "https://a.example/x",
+                "title": "A", "cited_text": "c", "encrypted_index": "I"}
+        events = [
+            {"type": "message_start", "message": {"role": "assistant", "content": [], "usage": {}}},
+            {"type": "content_block_start", "index": 0, "content_block":
+                {"type": "server_tool_use", "id": "s1", "name": "web_search", "input": {}}},
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": '{"query": "q"}'}},
+            {"type": "content_block_stop", "index": 0},
+            {"type": "content_block_start", "index": 1, "content_block": result},
+            {"type": "content_block_stop", "index": 1},
+            {"type": "content_block_start", "index": 2, "content_block": {"type": "text", "text": ""}},
+            {"type": "content_block_delta", "index": 2, "delta": {"type": "citations_delta", "citation": cite}},
+            {"type": "content_block_delta", "index": 2, "delta": {"type": "text_delta", "text": "cited"}},
+            {"type": "content_block_stop", "index": 2},
+            {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {}},
+            {"type": "message_stop"},
+        ]
+        wire = "".join(f"data: {json.dumps(e)}\n\n" for e in events).encode()
+        message = anthropic.read_stream(io.BytesIO(wire))
+        self.assertEqual(message["content"], [
+            {"type": "server_tool_use", "id": "s1", "name": "web_search", "input": {"query": "q"}},
+            result, {"type": "text", "text": "cited", "citations": [cite]}])
+
+    def test_anthropic_web_search_pauses_and_continues(self):
+        use = {"type": "server_tool_use", "id": "s1", "name": "web_search", "input": {"query": "python release"}}
+        result = {"type": "web_search_tool_result", "tool_use_id": "s1", "content": [
+            {"type": "web_search_result", "url": "https://www.python.org/downloads/", "title": "P", "encrypted_content": "E"}]}
+        cite = {"type": "web_search_result_location", "url": "https://www.python.org/downloads/",
+                "title": "P", "cited_text": "3.15", "encrypted_index": "I"}
+        outputs = [
+            {"content": [use], "stop_reason": "pause_turn"},
+            {"content": [result, {"type": "text", "text": "It is "},
+                         {"type": "text", "text": "3.15", "citations": [cite]},
+                         {"type": "text", "text": "."}],
+             "stop_reason": "end_turn"},
+        ]
+        requests = []
+        def transport(request, **kwargs):
+            requests.append(json.loads(request.data))
+            out = outputs.pop(0)
+            out['usage'] = {"input_tokens": 1, "output_tokens": 1,
+                            "server_tool_use": {"web_search_requests": 1}}
+            return WireResponse(out, sse=False)
+        session = sessions.Session.new()
+        session.model = anthropic.DEFAULT_MODEL
+        session.messages.append({"role": "user", "content": "latest python?"})
+        # A finished background job must not be reported in the middle of
+        # the paused reply.
+        notices = iter([None, "[event] job done"])
+        with patch.object(tools, 'WEB_SEARCH_ON', True), patch.object(anthropic, 'load_token', return_value='fake'), \
+                patch.object(anthropic.urllib.request, 'urlopen', side_effect=transport), \
+                patch('claude_light.agent.collect_events', side_effect=lambda **kw: next(notices, None)):
+            stop = run_turn([{"type": "text", "text": anthropic.IDENTITY}], session, CacheState('1h'), anthropic)
+        self.assertEqual(stop, 'end_turn')
+        self.assertIn(tools.WEB_SEARCH_TOOL, requests[0]['tools'])
+        # The paused reply goes back as it is, last, with the cache marker.
+        self.assertEqual(requests[1]['messages'][-1],
+                         {"role": "assistant", "content": [dict(use, cache_control={"type": "ephemeral", "ttl": "1h"})]})
+        self.assertEqual([m["role"] for m in session.messages], ["user", "assistant", "assistant"])
+        self.assertNotIn("job done", json.dumps(session.messages))
+        out = sys.stdout.getvalue()
+        self.assertIn("[web_search] python release", out)
+        self.assertIn("(1 result: www.python.org)", out)
+        self.assertIn("It is 3.15.\n", out)
+        self.assertIn("[source] https://www.python.org/downloads/", out)
+        self.assertIn("| 2 web searches |", out)
+        # Both halves answer each other: repair leaves them alone.
+        before = json.dumps(session.messages)
+        repair(session.messages)
+        self.assertEqual(json.dumps(session.messages), before)
+
+    def test_unanswered_web_searches_are_dropped(self):
+        use = {"type": "server_tool_use", "id": "s1", "name": "web_search", "input": {"query": "q"}}
+        messages = [{"role": "user", "content": "hi"},
+                    {"role": "assistant", "content": [{"type": "text", "text": "looking"}, use]},
+                    {"role": "user", "content": "never mind"},
+                    {"role": "assistant", "content": [dict(use, id="s2")]}]
+        repair(messages)
+        self.assertEqual(messages[1]["content"], [{"type": "text", "text": "looking"}])
+        self.assertEqual(messages[3]["content"], [{"type": "text", "text": "(interrupted by user)"}])
+        # ...and so is one of a cut-off reply.
+        outputs = [{"content": [{"type": "text", "text": "partial"}, use], "stop_reason": "max_tokens"}]
+        session = sessions.Session.new()
+        session.model = anthropic.DEFAULT_MODEL
+        session.messages.append({"role": "user", "content": "go"})
+        with patch.object(anthropic, 'load_token', return_value='fake'), self.anthropic_transport(outputs):
+            run_turn([{"type": "text", "text": anthropic.IDENTITY}], session, CacheState('1h'), anthropic)
+        self.assertEqual(session.messages[-1], {"role": "assistant", "content": [{"type": "text", "text": "partial"}]})
+
+    def test_web_search_tweak_gives_each_provider_its_tool(self):
+        def tools_of(call):
+            body = {}
+            def capture(b):
+                body.update(b)
+                raise ApiError(500, "stop")
+            with self.assertRaises(ApiError):
+                call(capture)
+            return body["tools"]
+        anthropic_tools = lambda post: (patch.object(anthropic, 'post', side_effect=post),)
+        for on in (False, True):
+            with self.subTest(on=on), patch.object(tools, 'WEB_SEARCH_ON', on):
+                def claude(post):
+                    with patch.object(anthropic, 'post', side_effect=post):
+                        anthropic.call_api(anthropic.DEFAULT_MODEL, [{"type": "text", "text": "s"}],
+                                           [{"role": "user", "content": "hi"}], CacheState('1h'))
+                def gpt(post):
+                    with patch.object(codex, 'post', side_effect=post):
+                        codex.call_api(codex.DEFAULT_MODEL, [{"type": "text", "text": "s"}],
+                                       [{"role": "user", "content": "hi"}], AutoCacheState('Codex'))
+                self.assertEqual(tools.WEB_SEARCH_TOOL in tools_of(claude), on)
+                self.assertEqual({"type": "web_search"} in tools_of(gpt), on)
+        # The tweak is accepted for every provider.
+        bodies = []
+        def transport(request, **kwargs):
+            bodies.append(json.loads(request.data))
+            return WireResponse({"content": [{"type": "text", "text": "ok"}], "stop_reason": "end_turn",
+                                 "usage": {"input_tokens": 1, "output_tokens": 1}}, sse=False)
+        with patch('sys.argv', ['claude-light', '-T', 'enable-web-search', 'hi']), \
+                patch.object(anthropic, 'load_token', return_value='fake'), \
+                patch.object(anthropic.urllib.request, 'urlopen', side_effect=transport), \
+                patch.object(tools, 'WEB_SEARCH_ON', False):
+            cli.main()
+            self.assertTrue(tools.WEB_SEARCH_ON)
+        self.assertIn(tools.WEB_SEARCH_TOOL, bodies[0]['tools'])
+        with patch('sys.argv', ['claude-light', '-p', 'codex', '-T', 'enable-web-search', 'hi']), \
+                patch.object(codex, 'authenticate'), patch.object(codex, 'post', return_value=response([text_item('hi')])), \
+                patch.object(tools, 'WEB_SEARCH_ON', False):
+            cli.main()
+            self.assertTrue(tools.WEB_SEARCH_ON)
+
+    def test_codex_web_search_is_shown_and_replayed(self):
+        search = {"type": "web_search_call", "id": "ws_1", "status": "completed",
+                  "action": {"type": "search", "query": "python release"}}
+        page = {"type": "web_search_call", "id": "ws_2", "status": "completed",
+                "action": {"type": "open_page", "url": "https://www.python.org/downloads/"}}
+        failed = {"type": "web_search_call", "id": "ws_3", "status": "failed", "action": {"type": "search", "query": "x"}}
+        answer = text_item("It is 3.15.")
+        answer["content"][0]["annotations"] = [
+            {"type": "url_citation", "start_index": 6, "end_index": 10,
+             "url": "https://www.python.org/downloads/", "title": "Python"}]
+        requests = []
+        outputs = iter([response([search, page, failed, answer]), response([text_item('ok')])])
+        def transport(request, **kwargs):
+            requests.append(json.loads(request.data))
+            return WireResponse(next(outputs))
+        session = sessions.Session.new()
+        session.provider, session.model = 'codex', codex.DEFAULT_MODEL
+        session.messages.append({"role": "user", "content": "latest python?"})
+        with patch.object(tools, 'WEB_SEARCH_ON', True), \
+                patch.object(codex, 'credentials', return_value=('token', 'account', True)), \
+                patch.object(codex.urllib.request, 'urlopen', side_effect=transport):
+            run_turn([{"type": "text", "text": "system"}], session, AutoCacheState('Codex'), codex)
+            session.messages.append({"role": "user", "content": "thanks"})
+            run_turn([{"type": "text", "text": "system"}], session, AutoCacheState('Codex'), codex)
+        out = sys.stdout.getvalue()
+        self.assertIn("[web_search] python release\n", out)
+        self.assertIn("[web_search] open https://www.python.org/downloads/\n", out)
+        self.assertIn("(search failed: failed)", out)
+        self.assertIn("It is 3.15.\n[source] https://www.python.org/downloads/\n", out)
+        self.assertIn("| 2 web searches |", out)  # ws_1 and ws_3; opening a page is not one
+        # The items go back as they came; the display blocks do not.
+        self.assertEqual(requests[1]['input'][1:5], [search, page, failed, answer])
+        self.assertNotIn('"type": "web_search"', json.dumps(requests[1]['input']))
+        # A resumed session shows them again.
+        sys.stdout.seek(0)
+        sys.stdout.truncate()
+        from claude_light.agent import show_history
+        show_history(sessions.Session.load(str(session.path)).messages)
+        self.assertIn("[web_search] python release\n", sys.stdout.getvalue())
+
     def test_session_dir_is_outside_the_working_directory(self):
         with patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / 'state')}):
             d = sessions.session_dir(Path('/work/my project'))
@@ -465,6 +639,18 @@ class TransportTests(unittest.TestCase):
             with self.subTest(kind=kind), self.assertRaises(ApiError):
                 codex.read_response(stream)
 
+    def test_empty_completed_output_takes_the_done_items(self):
+        # The ChatGPT backend leaves response.completed's output empty
+        # when the reply ran a web search.
+        search = {"type": "web_search_call", "status": "completed",
+                  "action": {"type": "search", "query": "q"}}
+        events = [{"type": "response.output_item.done", "output_index": 1, "item": text_item('hi')},
+                  {"type": "response.output_item.done", "output_index": 0, "item": search},
+                  {"type": "response.completed", "response": response([])}]
+        stream = io.BytesIO(''.join('data: ' + json.dumps(e) + '\n\n' for e in events).encode())
+        stream.headers = {"Content-Type": "text/event-stream"}
+        self.assertEqual(codex.read_response(stream)['output'], [search, text_item('hi')])
+
     def test_sse_crlf_and_multiline(self):
         payload = json.dumps({"type": "response.completed", "response": response([text_item('日本語')])})
         split = payload.index('"response":')
@@ -663,6 +849,57 @@ class AgyTests(unittest.TestCase):
             cli.main()
         saved = sessions.Session.load()
         self.assertEqual((saved.provider, saved.model), ('agy', agy.DEFAULT_MODEL))
+
+
+    def test_web_search_is_a_grounded_request_of_its_own(self):
+        call = {"functionCall": {"name": "google_web_search", "args": {"query": "日本 首都"}, "id": "c1"}}
+        # The answer's grounding: offsets are of its UTF-8 bytes.
+        answer = "首都は東京です。人口は多い。"
+        first_end = len("首都は東京です。".encode())
+        grounded = agy_stream([{"text": "首都は"}, {"text": answer[3:]}])
+        event = json.loads(grounded.getvalue().decode().removeprefix("data: "))
+        event["response"]["candidates"][0]["groundingMetadata"] = {
+            "webSearchQueries": ["日本 首都"],
+            "groundingChunks": [{"web": {"uri": "https://redirect/1", "title": "example.jp"}},
+                                {"web": {"uri": "https://redirect/2", "title": ""}}],
+            "groundingSupports": [
+                {"segment": {"endIndex": first_end}, "groundingChunkIndices": [0]},
+                {"segment": {"endIndex": len(answer.encode())}, "groundingChunkIndices": [0, 1]}]}
+        grounded = io.BytesIO(("data: " + json.dumps(event) + "\r\n\r\n").encode())
+        session = sessions.Session.new()
+        session.provider, session.model = 'agy', 'gemini-4-hydrogen-low'
+        session.messages.append({"role": "user", "content": "日本の首都は?"})
+        with patch.object(tools, 'WEB_SEARCH_ON', True), \
+                self.transport([agy_stream([call]), grounded, agy_stream([{"text": "東京です。"}])]):
+            run_turn([{"type": "text", "text": "system"}], session, AutoCacheState('Antigravity'), agy)
+        decls = self.requests[0]["request"]["tools"][0]["functionDeclarations"]
+        self.assertIn("google_web_search", [d["name"] for d in decls])
+        self.assertTrue(next(d for d in decls if d["name"] == "google_web_search")["description"])
+        self.assertEqual([d["name"] for d in decls if "description" in d], ["google_web_search"])
+        search = self.requests[1]
+        self.assertEqual(search["model"], "gemini-4-hydrogen-sonar")
+        self.assertEqual(search["request"]["tools"], [{"googleSearch": {}}])
+        self.assertEqual(search["request"]["contents"], [{"role": "user", "parts": [{"text": "日本 首都"}]}])
+        self.assertEqual(search["request"]["generationConfig"], {"thinkingConfig": {"thinkingLevel": "low"}})
+        result = self.requests[2]["request"]["contents"][-1]["parts"][0]["functionResponse"]
+        self.assertEqual(result["name"], "google_web_search")
+        self.assertEqual(result["response"]["output"],
+                         'Web search results for "日本 首都":\n\n首都は東京です。[1]人口は多い。[1][2]\n\n'
+                         'Sources:\n[1] example.jp (https://redirect/1)\n[2] redirect (https://redirect/2)')
+        out = sys.stdout.getvalue()
+        self.assertIn("[web_search] 日本 首都\n(2 results: example.jp, redirect)\n", out)
+        self.assertIn("| 1 web search |", out)
+
+    def test_failed_or_empty_web_search(self):
+        with self.transport([urllib.error.HTTPError(agy.API, 500, "boom", {}, io.BytesIO(b"{}")),
+                             agy_stream([{"text": ""}])]):
+            text, is_error, names = agy.web_search('gemini-4-hydrogen-low', 'q')
+            self.assertTrue(is_error)
+            self.assertIn("web search failed: API error 500", text)
+            text, is_error, names = agy.web_search('gemini-4-hydrogen-low', 'q')
+            self.assertEqual((is_error, names), (False, []))
+            self.assertIn('No search results', text)
+        self.assertTrue(agy.web_search('gemini-4-hydrogen-low', ' ')[1])
 
 
 class AgyAuthTests(unittest.TestCase):
@@ -976,6 +1213,13 @@ class MuseChatTests(unittest.TestCase):
         message = {"role": "assistant", "content": blocks}
         self.assertEqual(muse_chat.assistant_text(message),
                          'Checking.\n\n<bash background="true">\nmake\n</bash>\n\n<view_image path="a b.png"/>')
+
+    def test_web_search_lets_muse_use_its_own_tools(self):
+        system = [{"type": "text", "text": "s"}]
+        self.assertNotIn(muse_chat.WEB_HELP, muse_chat.protocol(system))
+        with patch.object(tools, 'WEB_SEARCH_ON', True):
+            text = muse_chat.protocol(system)
+        self.assertIn("do not use them unless the user asks you to. The exception is the web", text)
 
     def test_cli_and_model_check(self):
         fake = FakeMuse(['hello'])

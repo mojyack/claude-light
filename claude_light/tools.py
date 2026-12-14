@@ -46,13 +46,47 @@ VIEW_IMAGE_TOOL = {
 EDIT_TOOL_ON = False
 
 
-def model_tools(edit_tools=()):
+def model_tools(edit_tools=(), search_tools=()):
     """The tools given to the model, in the common (Anthropic) schema;
-    edit_tools: the provider's trained ones, given with EDIT_TOOL_ON."""
-    return [BASH_TOOL, VIEW_IMAGE_TOOL] + (list(edit_tools) if EDIT_TOOL_ON else [])
+    edit_tools / search_tools: the provider's trained ones, given with
+    EDIT_TOOL_ON / WEB_SEARCH_ON (a search tool a provider's server runs
+    has a type of its own and no input_schema)."""
+    return ([BASH_TOOL, VIEW_IMAGE_TOOL] + (list(edit_tools) if EDIT_TOOL_ON else [])
+            + (list(search_tools) if WEB_SEARCH_ON else []))
 
 
 TEXT_EDITOR_TOOL = {"type": "text_editor_20250728", "name": "str_replace_based_edit_tool"}
+
+# Whether the model gets a web search tool (the enable-web-search tweak),
+# in the form its provider's models were trained on:
+# - Claude: Anthropic's server-side search, run by the API within a reply.
+#   Its calls and results come back as server_tool_use and
+#   web_search_tool_result blocks, kept in the history as they are (the
+#   results are encrypted; the model reads them back on later requests).
+# - Codex: the Responses API's built-in web_search, also run by the
+#   server; its web_search_call items are replayed with the rest.
+# - Antigravity: the Gemini CLI's google_web_search, a function tool that
+#   claude-light runs as a request of its own with Google Search
+#   grounding (agy.web_search).
+# - Muse: its own search tools on its server (allowed in the protocol).
+# Searches run by a server are shown from "web_search" display blocks
+# (agent.show_server_block), which no provider sends back.
+WEB_SEARCH_ON = False
+# max_uses: searches per request, so a reply cannot run away with them.
+WEB_SEARCH_TOOL = {"type": "web_search_20250305", "name": "web_search", "max_uses": 5}
+CODEX_WEB_SEARCH_TOOL = {"type": "web_search"}
+GEMINI_WEB_SEARCH_TOOL = {
+    "name": "google_web_search",
+    "description": ("Performs a web search using Google Search (via the Gemini API) and"
+                    " returns the results. This tool is useful for finding information on"
+                    " the internet based on a query."),
+    "input_schema": {"type": "object", "properties": {
+        "query": {"type": "string",
+                  "description": "The search query to find information on the web."},
+    }, "required": ["query"]},
+}
+# Search tools claude-light runs itself (by provider.web_search).
+WEB_SEARCH_TOOL_NAMES = ("google_web_search",)
 
 # apply_patch is a freeform tool (not JSON) with this grammar, as in the
 # Codex CLI.

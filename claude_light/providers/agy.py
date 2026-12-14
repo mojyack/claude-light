@@ -10,12 +10,13 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from urllib.parse import urlsplit
 
 from .agy_auth import access_token
 from .base import ApiError, combined, split_effort
 from ..messages import as_blocks, merge_roles
 from ..terminal import Activity, META
-from ..tools import GEMINI_EDIT_TOOLS, model_tools
+from ..tools import GEMINI_EDIT_TOOLS, GEMINI_WEB_SEARCH_TOOL, model_tools
 
 # Same ids as `agy models`: a model and its thinking level.
 DEFAULT_MODEL = "gemini-4-hydrogen-medium"
@@ -180,8 +181,9 @@ def contents(messages):
     return result
 
 
-def read_stream(response):
-    """Collect the parts, usage and finish reason of an SSE stream."""
+def read_stream(response, grounding=None):
+    """Collect the parts, usage and finish reason of an SSE stream; and
+    the candidates' groundingMetadata into the list `grounding`, if given."""
     parts, usage, finish, frame = [], {}, None, []
 
     def consume():
@@ -207,6 +209,8 @@ def read_stream(response):
         for candidate in data.get("candidates") or []:
             parts.extend((candidate.get("content") or {}).get("parts") or [])
             finish = candidate.get("finishReason") or finish
+            if grounding is not None and candidate.get("groundingMetadata"):
+                grounding.append(candidate["groundingMetadata"])
 
     with response:
         for line in response:
@@ -277,22 +281,78 @@ def call_api(model, system, messages, cache):
         generation = {"thinkingConfig": {"thinkingLevel": level}} if level else {}
         inner = {"contents": contents(messages),
                  "systemInstruction": {"parts": [{"text": b["text"]} for b in system]},
+                 # Only the search tool goes with its description (the
+                 # others never have: the models know them by name).
                  "tools": [{"functionDeclarations": [
-                     {"name": tool["name"], "parameters": tool["input_schema"]}
-                     for tool in model_tools(GEMINI_EDIT_TOOLS)]}],
+                     {"name": tool["name"], "parameters": tool["input_schema"],
+                      **({"description": tool["description"]}
+                         if tool is GEMINI_WEB_SEARCH_TOOL else {})}
+                     for tool in model_tools(GEMINI_EDIT_TOOLS, [GEMINI_WEB_SEARCH_TOOL])]}],
                  "generationConfig": generation}
         started = time.monotonic()
-        for attempt in range(2):
-            body = {"project": project(), "model": api_model, "request": inner,
-                    "userAgent": USER_AGENT, "requestId": str(uuid.uuid4())}
-            try:
-                result = normalize(*read_stream(request(
-                    "streamGenerateContent?alt=sse", body, stream=True, timeout=300)))
-                break
-            except ApiError as e:
-                # 503 "no capacity" comes and goes; one retry usually gets through.
-                if e.code != 503 or attempt:
-                    raise
-                time.sleep(RETRY_WAIT)
-    cache.record(body, started, result["usage"])
+        result = normalize(*generate(api_model, inner))
+    cache.record({"model": api_model, "request": inner}, started, result["usage"])
     return result
+
+
+def generate(api_model, inner, grounding=None):
+    """Run a generateContent request (retrying a 503 once); returns
+    read_stream's (parts, usage, finish)."""
+    for attempt in range(2):
+        body = {"project": project(), "model": api_model, "request": inner,
+                "userAgent": USER_AGENT, "requestId": str(uuid.uuid4())}
+        try:
+            return read_stream(request("streamGenerateContent?alt=sse", body, stream=True,
+                                       timeout=300), grounding)
+        except ApiError as e:
+            if e.code != 503 or attempt:
+                raise
+            # 503 "no capacity" comes and goes; one retry usually gets through.
+            time.sleep(RETRY_WAIT)
+
+
+def grounded_text(text, metadata):
+    """The answer of a grounded request with [n] markers after the parts
+    each source supports and a list of the sources, as the Gemini CLI's
+    google_web_search returns it; and the sources' names."""
+    chunks = [c.get("web") or {} for m in metadata for c in m.get("groundingChunks") or ()]
+    data = text.encode()
+    marks = {}  # byte offset -> markers (offsets are of the UTF-8 text)
+    for m in metadata:
+        for support in m.get("groundingSupports") or ():
+            end = (support.get("segment") or {}).get("endIndex")
+            indices = support.get("groundingChunkIndices") or ()
+            if isinstance(end, int) and 0 <= end <= len(data) and indices:
+                marks[end] = marks.get(end, "") + "".join(f"[{i + 1}]" for i in indices)
+    for end in sorted(marks, reverse=True):
+        data = data[:end] + marks[end].encode() + data[end:]
+    text = data.decode("utf-8", "replace")
+    names = [c.get("title") or urlsplit(c.get("uri", "")).hostname or "?" for c in chunks]
+    if chunks:
+        text += "\n\nSources:\n" + "\n".join(
+            f"[{i}] {name} ({c.get('uri', '')})" for i, (name, c) in enumerate(zip(names, chunks), 1))
+    return text, names
+
+
+def web_search(model, query):
+    """Run google_web_search: the query as a request of its own with
+    Google Search grounding (a request cannot both search and call
+    functions), on the session's model. Returns (text, is_error, names of
+    the sources)."""
+    if not query.strip():
+        return "Error: the query is empty.", True, []
+    grounding = []
+    try:
+        with Activity("searching the web", META):
+            api_model, level = resolve(model)
+            inner = {"contents": [{"role": "user", "parts": [{"text": query}]}],
+                     "tools": [{"googleSearch": {}}],
+                     "generationConfig": {"thinkingConfig": {"thinkingLevel": level}} if level else {}}
+            parts, _, finish = generate(api_model, inner, grounding)
+    except (ApiError, OSError) as e:
+        return f"Error: web search failed: {e}", True, []
+    answer = "".join(p.get("text", "") for p in compact(parts) if not p.get("thought")).strip()
+    if not answer:
+        return f'No search results or information found for query: "{query}" ({finish})', False, []
+    text, names = grounded_text(answer, grounding)
+    return f'Web search results for "{query}":\n\n{text}', False, names

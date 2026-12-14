@@ -7,7 +7,8 @@ Responses API, Antigravity's Gemini API or a muse.ai side chat, without
 launching Claude Code, Codex or agy for inference.
 
 - Two tools: `bash` (foreground or background) and `view_image`; a file
-  edit tool in each model's trained format with the `enable-edit-tool` tweak
+  edit tool in each model's trained format with the `enable-edit-tool` tweak,
+  and a web search tool with `enable-web-search`
 - Near-empty system prompt (the provider's identity line and the working directory),
   no permission prompts, no CLAUDE.md/skills/plugins
 - Claude prompt caching with idle keep-alive; Codex / Antigravity automatic caching; Muse server-side context; background job output wakes the model as `[event]` messages
@@ -91,6 +92,24 @@ model, with the measurements.
   times), and a miss says where something close is. Edits are shown as a
   diff. The system prompt does not push the tool, so the model still uses
   `sed -i` or a script where one command does more.
+- `enable-web-search` (experimental): a web search tool in the form the
+  provider's models were trained on. Each search is shown as
+  `[web_search] QUERY`, and the summary line counts them.
+  - Claude: Anthropic's server-side web search (`web_search_20250305`, at
+    most 5 searches per request), run by the API within a reply. The
+    hosts of its results are shown, and the pages cited in the reply as
+    `[source] URL` lines. The results stay in the history (encrypted, for
+    the model only).
+  - Codex: the Responses API's built-in `web_search`, also run by the
+    server (opening or searching a page is shown too); cited pages as
+    with Claude.
+  - Antigravity: the Gemini CLI's `google_web_search`. claude-light runs
+    each call as a request of its own with Google Search grounding, on
+    the session's model; the result is the grounded answer with `[n]`
+    markers and its sources.
+  - Muse: the protocol lets Muse use its own tools on its server to
+    search and read the web (from the next time the protocol is sent: a
+    new side chat or after compaction). Its searches are not shown.
 
 A reply the API refuses (`refusal`, or a provider's safety filter) or cuts
 off (`max_tokens`, context window) ends the turn with a `[stopped]`
