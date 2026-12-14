@@ -121,10 +121,80 @@ def post(body):
         },
     )
     try:
+        # The timeout is per read: a stream sends pings while the model thinks.
         with urllib.request.urlopen(req, timeout=300) as resp:
+            if "text/event-stream" in (resp.headers.get("Content-Type") or ""):
+                return read_stream(resp)
             return json.loads(resp.read())
     except urllib.error.HTTPError as e:
         raise ApiError(e.code, e.read().decode("utf-8", "replace")[:500])
+
+
+def stream_events(resp):
+    """The JSON payloads of an SSE stream."""
+    frame = []
+    for line in [*resp, b""]:
+        try:
+            line = line.decode("utf-8").rstrip("\r\n")
+        except UnicodeError as e:
+            raise ApiError(502, "Claude returned invalid UTF-8") from e
+        if line.startswith("data:"):
+            frame.append(line[5:].removeprefix(" "))
+        elif not line and frame:
+            payload = "\n".join(frame)
+            frame.clear()
+            try:
+                yield json.loads(payload)
+            except ValueError as e:
+                raise ApiError(502, "Claude returned invalid JSON") from e
+
+
+def read_stream(resp):
+    """Assemble a streamed Messages API reply into the message a
+    non-streaming request returns."""
+    message, partial_json = None, {}
+    for event in stream_events(resp):
+        kind = event.get("type")
+        if kind == "error":
+            error = event.get("error") or {}
+            code = 529 if error.get("type") == "overloaded_error" else 502
+            raise ApiError(code, json.dumps(error)[:500])
+        if kind == "message_start":
+            message = event["message"]
+            message.setdefault("content", [])
+            continue
+        if message is None:
+            continue  # ping
+        content = message["content"]
+        if kind == "content_block_start":
+            content.append(event["content_block"])
+        elif kind == "content_block_delta":
+            block, delta = content[event["index"]], event["delta"]
+            dtype = delta.get("type")
+            if dtype == "text_delta":
+                block["text"] = block.get("text", "") + delta["text"]
+            elif dtype == "thinking_delta":
+                block["thinking"] = block.get("thinking", "") + delta["thinking"]
+            elif dtype == "signature_delta":
+                block["signature"] = block.get("signature", "") + delta["signature"]
+            elif dtype == "input_json_delta":
+                i = event["index"]
+                partial_json[i] = partial_json.get(i, "") + delta["partial_json"]
+            elif dtype == "citations_delta":
+                block.setdefault("citations", []).append(delta["citation"])
+        elif kind == "content_block_stop":
+            i = event["index"]
+            if i in partial_json:
+                try:
+                    content[i]["input"] = json.loads(partial_json.pop(i) or "{}")
+                except ValueError:
+                    content[i]["input"] = {}  # cut off; such calls are not run
+        elif kind == "message_delta":
+            message.update(event.get("delta") or {})
+            message["usage"] = {**(message.get("usage") or {}), **(event.get("usage") or {})}
+        elif kind == "message_stop":
+            return message
+    raise ApiError(502, "Claude stream ended before message_stop")
 
 
 def call_api(model, system, messages, cache):
@@ -132,7 +202,10 @@ def call_api(model, system, messages, cache):
     system, messages = with_cache_markers(system, merge_roles(messages), cache.ttl)
     body = {
         "model": model,
-        "max_tokens": 16384,
+        # Thinking counts against it: a low limit cuts off long thoughts
+        # and large file writes. Streaming keeps such long replies alive.
+        "max_tokens": 64000,
+        "stream": True,
         "thinking": {"type": "adaptive"},
         "output_config": {"effort": effort},
         "system": system,
@@ -153,7 +226,7 @@ def keep_cache_alive(cache):
     started = time.monotonic()
     try:
         with Activity("refreshing the prompt cache", META):
-            resp = post(dict(cache.body, max_tokens=0))
+            resp = post(dict(cache.body, max_tokens=0, stream=False))
     except (ApiError, OSError, KeyboardInterrupt) as e:
         cache.retry_at = time.monotonic() + 60
         say(f"[cache keep-alive failed: {e}]", ERROR)

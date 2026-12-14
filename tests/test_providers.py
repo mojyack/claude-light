@@ -139,9 +139,45 @@ class AgentIntegration(unittest.TestCase):
         self.assertEqual(requests[0]['model'], 'claude-opus-5-5')
         self.assertEqual(requests[0]['thinking'], {"type": "adaptive"})
         self.assertEqual(requests[0]['output_config'], {"effort": "high"})
+        self.assertEqual((requests[0]['max_tokens'], requests[0]['stream']), (64000, True))
         self.assertEqual(requests[1]['messages'][-1]['content'][0]['content'], 'claude works')
         self.assertTrue(cache.cached)
         self.assertNotIn('cache_control', session.messages[0])
+
+    def test_anthropic_streamed_reply_is_assembled(self):
+        events = [
+            {"type": "message_start", "message": {"id": "m", "role": "assistant", "content": [],
+                                                  "stop_reason": None, "usage": {"input_tokens": 5, "output_tokens": 1}}},
+            {"type": "ping"},
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": "", "signature": ""}},
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "hm"}},
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": "sig"}},
+            {"type": "content_block_stop", "index": 0},
+            {"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}},
+            {"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "he"}},
+            {"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "llo"}},
+            {"type": "content_block_stop", "index": 1},
+            {"type": "content_block_start", "index": 2, "content_block": {"type": "tool_use", "id": "t1", "name": "bash", "input": {}}},
+            {"type": "content_block_delta", "index": 2, "delta": {"type": "input_json_delta", "partial_json": '{"comm'}},
+            {"type": "content_block_delta", "index": 2, "delta": {"type": "input_json_delta", "partial_json": 'and": "ls"}'}},
+            {"type": "content_block_stop", "index": 2},
+            {"type": "message_delta", "delta": {"stop_reason": "tool_use", "stop_sequence": None}, "usage": {"output_tokens": 42}},
+            {"type": "message_stop"},
+        ]
+        wire = "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events).encode()
+        message = anthropic.read_stream(io.BytesIO(wire))
+        self.assertEqual(message["content"], [
+            {"type": "thinking", "thinking": "hm", "signature": "sig"},
+            {"type": "text", "text": "hello"},
+            {"type": "tool_use", "id": "t1", "name": "bash", "input": {"command": "ls"}}])
+        self.assertEqual(message["stop_reason"], "tool_use")
+        self.assertEqual(message["usage"], {"input_tokens": 5, "output_tokens": 42})
+        error = f"data: {json.dumps({'type': 'error', 'error': {'type': 'overloaded_error', 'message': 'busy'}})}\n\n"
+        with self.assertRaises(ApiError) as cm:
+            anthropic.read_stream(io.BytesIO(error.encode()))
+        self.assertEqual(cm.exception.code, 529)
+        with self.assertRaises(ApiError):
+            anthropic.read_stream(io.BytesIO(wire[:len(wire) // 2]))
 
     def anthropic_transport(self, outputs):
         def transport(request, **kwargs):
