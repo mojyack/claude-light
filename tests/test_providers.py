@@ -347,6 +347,49 @@ class DeleteTests(unittest.TestCase):
         session.save()
         self.assertIs(cli.slash_command("/goto 3", None, session), True)
 
+    def test_goto_back_from_here(self):
+        # Here is two'' (one -> two''): -1 redoes two'', -2 goes to the start.
+        session = self.tree()
+        self.assertEqual(cli.slash_command("/goto -1", None, session), "two''")
+        self.assertEqual(self.texts(session.messages), ["one", "1"])
+        cli.slash_command("/goto 3", None, session)  # one -> two -> three
+        self.assertEqual(cli.slash_command("/goto -2", None, session), "two")
+        self.assertEqual(self.texts(session.messages), ["one", "1"])
+        cli.slash_command("/goto 3", None, session)
+        self.assertEqual(cli.slash_command("/goto -3", None, session), "one")
+        self.assertEqual(session.messages, [])
+        cli.slash_command("/goto 3", None, session)
+        for line, error in [("/goto -4", "cannot go back 4 turns: 3"), ("/goto -0", "usage: /goto -N"),
+                            ("/goto -x", "usage: /goto N")]:
+            out, _ = self.command(line, session)
+            self.assertIn(error, out)
+        self.assertEqual(len(session.messages), 6)
+
+    def test_goto_ahead_from_here(self):
+        # one -> {two -> three, two' -> three', two''}
+        session = self.tree()
+        cli.slash_command("/goto 0", None, session)
+        self.assertEqual(cli.slash_command("/goto +1", None, session), "two''")
+        self.assertEqual(self.texts(session.messages), ["one", "1"])
+        out, _ = self.command("/goto +2", session)
+        self.assertIn("[the way forks right here: /goto 2 or /goto 4 or /goto 6 (see /tree)]", out)
+        self.assertEqual(len(session.messages), 2)
+        cli.slash_command("/goto 0", None, session)
+        out, _ = self.command("/goto +3", session)
+        self.assertIn("[the way forks after 1 turn: /goto 2", out)
+        self.assertEqual(session.messages, [])
+        cli.slash_command("/goto 2", None, session)
+        self.assertIs(cli.slash_command("/goto +1", None, session), True)
+        self.assertEqual(self.texts(session.messages)[-1], "3")
+        for line, error in [("/goto +1", "cannot go forward 1 turn: 0 ahead"), ("/goto +0", "usage: /goto +N"),
+                            ("/goto +x", "usage: /goto N")]:
+            out, _ = self.command(line, session)
+            self.assertIn(error, out)
+        cli.slash_command("/goto 2", None, session)
+        out, _ = self.command("/goto +2", session)
+        self.assertIn("cannot go forward 2 turns: 1 ahead", out)
+        self.assertEqual(self.texts(session.messages)[-1], "2")
+
     def test_deleting_everything_from_the_start_removes_the_file(self):
         session = self.tree()
         self.command("/goto 0", session)

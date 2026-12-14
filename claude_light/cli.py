@@ -8,7 +8,7 @@ from .cache import CacheState, AutoCacheState
 from .messages import add_input, repair
 from .providers import agy, anthropic, codex, muse_chat
 from .providers.base import ApiError
-from .sessions import Session, is_turn_start, next_input, turn_tree
+from .sessions import Session, is_turn_start, next_input, turn_tree, turns_after
 from .terminal import ASK, LineReader, PENDING, PROMPT, META, ERROR, ask, say, color_event, tmux_window_name
 from .sandbox import Sandbox
 from . import tools, tweaks
@@ -24,6 +24,8 @@ SLASH_HELP = """\
 /goto N              go back (or forward) to just after turn N of /tree
                      (0: the start); typing there starts a new branch,
                      the input of the turn that followed is pre-typed
+/goto -N             go back N turns from here (-1: before this turn)
+/goto +N             go forward N turns from here (not past a fork)
 /delete N            delete turn N of /tree and every turn after it
                      (not one leading to where you are)
 /help                this help
@@ -43,6 +45,26 @@ def goto(session, node):
     show_history(session.messages)
     say(f"-- moved ({len(session.messages)} messages) --", META)
     return next_input(session, node, old_path)
+
+
+def go_ahead(session, count, targets, starts):
+    """/goto +N: go forward `count` turns from here, to the end of the
+    turn as /goto N would; refuses (without moving) at a fork."""
+    node = session.path_ids[-1] if session.path_ids else None
+    for done in range(count):
+        nexts = turns_after(session, node)
+        if len(nexts) != 1:
+            break
+        node = targets[starts.index(nexts[0])]
+    else:
+        return goto(session, node) or True
+    if not nexts:
+        say(f"[cannot go forward {plural(count, 'turn')}: {done} ahead of here]", ERROR)
+    else:
+        where = f"after {plural(done, 'turn')}" if done else "right here"
+        choices = " or ".join(f"/goto {starts.index(t)}" for t in nexts)
+        say(f"[the way forks {where}: {choices} (see /tree)]", ERROR)
+    return True
 
 
 def plural(n, word):
@@ -113,12 +135,27 @@ def slash_command(line, cache, session):
         session.sync()
         lines, targets, starts = turn_tree(session)
         n = int(args[0]) if args and args[0].isdigit() else None
+        # The turns on the way to here, for /goto -N.
+        path = [i for i in session.path_ids if is_turn_start(session.nodes[i]["message"])]
+        sign = args[0][:1] if args and args[0][1:].isdigit() else None
+        back = int(args[0][1:]) if sign == "-" else None
+        ahead = int(args[0][1:]) if sign == "+" else None
         if cmd == "/tree" and not args:
             say("\n".join(lines))
         elif cmd == "/goto" and n is not None and n < len(targets):
             return goto(session, targets[n]) or True
+        elif cmd == "/goto" and back is not None and 0 < back <= len(path):
+            # Just before the back-th turn from the end of the path.
+            return goto(session, session.nodes[path[-back]]["parent"]) or True
+        elif cmd == "/goto" and back is not None:
+            say(f"[cannot go back {plural(back, 'turn')}: {len(path)} on the way to here]"
+                if back else "usage: /goto -N (N >= 1)", ERROR)
+        elif cmd == "/goto" and ahead:
+            return go_ahead(session, ahead, targets, starts)
+        elif cmd == "/goto" and ahead is not None:
+            say("usage: /goto +N (N >= 1)", ERROR)
         elif cmd == "/goto":
-            say(f"usage: /goto N (0-{len(targets) - 1}, see /tree)", ERROR)
+            say(f"usage: /goto N (0-{len(targets) - 1}, see /tree), /goto -N or /goto +N", ERROR)
         elif n is not None and 0 < n < len(starts) and starts[n] not in session.path_ids:
             delete(session, starts[n], n)
         elif n is not None and 0 < n < len(starts):

@@ -132,12 +132,16 @@ the available list. The effort goes to the API as `output_config.effort`
 by Muse itself (high), so muse-chat has the single id `auto/auto-high`.
 
 At the prompt: `/keepalive [on|off]`, `/status`, `/tree`, `/goto N`,
-`/delete N`, `/help`.
+`/goto -N`, `/goto +N`, `/delete N`, `/help`.
 `/tree` shows the turns of the session (every branch) numbered, `[0]`
 being the start; `/goto N` jumps back or forward to just after turn N, and
 what you type there grows a new branch (to redo turn N, `/goto` the turn
-before it). The prompt comes back with the input of the turn that followed
-there already typed (the one you came from, else the newest), ready to edit
+before it). `/goto -N` goes back N turns from where you are along the
+way here: `/goto -1` to just before the current turn, to redo it.
+`/goto +N` goes forward N turns, but not past a fork: there it stops
+without moving and names the branches to `/goto` instead. The
+prompt comes back with the input of the turn that followed there already
+typed (the one you came from, else the newest), ready to edit
 and send again. Only the conversation moves; files changed by commands stay as
 they are. `/delete N` asks, then deletes turn N and every turn after it
 (the rest of that branch and any branches off it) from the session file

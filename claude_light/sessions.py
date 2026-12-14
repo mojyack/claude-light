@@ -180,6 +180,19 @@ def next_input(session, node, old_path):
     return "" if text.startswith("[event] ") else text
 
 
+def turns_after(session, node):
+    """The turn starts that follow node `node` (None: the start) without
+    passing another turn start; more than one means a fork."""
+    out, stack = [], [i for i, n in enumerate(session.nodes) if n["parent"] == node]
+    while stack:
+        i = stack.pop()
+        if is_turn_start(session.nodes[i]["message"]):
+            out.append(i)
+        else:
+            stack.extend(j for j, n in enumerate(session.nodes) if n["parent"] == i)
+    return sorted(out)
+
+
 def clip(text, room):
     """First line of `text`, control characters as spaces, cut to `room`
     terminal columns (wide characters count as 2, combining ones as 0);
