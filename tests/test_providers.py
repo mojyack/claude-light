@@ -331,6 +331,22 @@ class DeleteTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             session.delete(session.path_ids[2])
 
+    def test_goto_returns_the_next_input(self):
+        # Here is two'' (turn 6); going back offers the turn left behind.
+        session = self.tree()
+        self.assertEqual(cli.slash_command("/goto 1", None, session), "two''")
+        # From turn 1 again (not on the path now): the newest turn after it.
+        self.assertEqual(cli.slash_command("/goto 1", None, session), "two''")
+        # Along a path: the turn it went on with, not the newest.
+        cli.slash_command("/goto 3", None, session)
+        self.assertEqual(cli.slash_command("/goto 1", None, session), "two")
+        self.assertEqual(cli.slash_command("/goto 0", None, session), "one")
+        # Nothing after a branch's last turn; a job event is not offered.
+        self.assertIs(cli.slash_command("/goto 3", None, session), True)
+        session.messages += [{"role": "user", "content": "[event] job 1 exited"}]
+        session.save()
+        self.assertIs(cli.slash_command("/goto 3", None, session), True)
+
     def test_deleting_everything_from_the_start_removes_the_file(self):
         session = self.tree()
         self.command("/goto 0", session)

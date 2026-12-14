@@ -136,7 +136,9 @@ At the prompt: `/keepalive [on|off]`, `/status`, `/tree`, `/goto N`,
 `/tree` shows the turns of the session (every branch) numbered, `[0]`
 being the start; `/goto N` jumps back or forward to just after turn N, and
 what you type there grows a new branch (to redo turn N, `/goto` the turn
-before it). Only the conversation moves; files changed by commands stay as
+before it). The prompt comes back with the input of the turn that followed
+there already typed (the one you came from, else the newest), ready to edit
+and send again. Only the conversation moves; files changed by commands stay as
 they are. `/delete N` asks, then deletes turn N and every turn after it
 (the rest of that branch and any branches off it) from the session file
 for good; turns on the way to where you are cannot be deleted (`/goto`

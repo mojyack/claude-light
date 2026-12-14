@@ -161,6 +161,25 @@ def message_text(message):
                      if b.get("type") == "text")
 
 
+def next_input(session, node, old_path):
+    """The user input of the turn after the end of a turn `node` (None:
+    the start), to offer again after /goto: the turn `old_path` went on
+    with if it passes `node`, else the newest one. "" if there is none
+    or it is a job event."""
+    if node is None:
+        nexts = [old_path[0]] if old_path else []
+    elif node in old_path:
+        nexts = old_path[old_path.index(node) + 1:][:1]
+    else:
+        nexts = []
+    if not nexts:
+        nexts = [i for i, n in enumerate(session.nodes) if n["parent"] == node][-1:]
+    if not nexts or not is_turn_start(session.nodes[nexts[0]]["message"]):
+        return ""
+    text = message_text(session.nodes[nexts[0]]["message"])
+    return "" if text.startswith("[event] ") else text
+
+
 def clip(text, room):
     """First line of `text`, control characters as spaces, cut to `room`
     terminal columns (wide characters count as 2, combining ones as 0);

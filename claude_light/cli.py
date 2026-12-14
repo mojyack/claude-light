@@ -8,7 +8,7 @@ from .cache import CacheState, AutoCacheState
 from .messages import add_input, repair
 from .providers import agy, anthropic, codex, muse_chat
 from .providers.base import ApiError
-from .sessions import Session, is_turn_start, turn_tree
+from .sessions import Session, is_turn_start, next_input, turn_tree
 from .terminal import ASK, LineReader, PENDING, PROMPT, META, ERROR, ask, say, color_event, tmux_window_name
 from .sandbox import Sandbox
 from . import tools, tweaks
@@ -22,7 +22,8 @@ SLASH_HELP = """\
 /status              show cache, keep-alive, context and job status
 /tree                show the turns of this session as a tree
 /goto N              go back (or forward) to just after turn N of /tree
-                     (0: the start); typing there starts a new branch
+                     (0: the start); typing there starts a new branch,
+                     the input of the turn that followed is pre-typed
 /delete N            delete turn N of /tree and every turn after it
                      (not one leading to where you are)
 /help                this help
@@ -32,13 +33,16 @@ Anything else is sent to the model."""
 
 def goto(session, node):
     """Move to the end of a turn (None: the empty start) and show the
-    conversation up to there."""
+    conversation up to there. Returns the input of the turn that came
+    next (see next_input()) to put at the prompt."""
+    old_path = list(session.path_ids)
     session.move(node)
     repair(session.messages)  # e.g. a branch that ended in a crash
     session.save()
     say("-" * 20, META)
     show_history(session.messages)
     say(f"-- moved ({len(session.messages)} messages) --", META)
+    return next_input(session, node, old_path)
 
 
 def plural(n, word):
@@ -78,7 +82,8 @@ def delete(session, start, number):
 
 def slash_command(line, cache, session):
     """Handle a claude-light command; returns False if `line` is not one
-    (then it goes to Claude, so paths like /etc/hosts still work)."""
+    (then it goes to Claude, so paths like /etc/hosts still work), else
+    True or the text to put at the next prompt (non-empty)."""
     words = line.split()
     if not words:
         return False
@@ -111,7 +116,7 @@ def slash_command(line, cache, session):
         if cmd == "/tree" and not args:
             say("\n".join(lines))
         elif cmd == "/goto" and n is not None and n < len(targets):
-            goto(session, targets[n])
+            return goto(session, targets[n]) or True
         elif cmd == "/goto":
             say(f"usage: /goto N (0-{len(targets) - 1}, see /tree)", ERROR)
         elif n is not None and 0 < n < len(starts) and starts[n] not in session.path_ids:
@@ -275,7 +280,11 @@ def main():
             return
         if kind == "event":
             print(color_event(text), flush=True)
-        elif not text.strip() or slash_command(text.strip(), cache, session):
+        elif not text.strip():
+            continue
+        elif done := slash_command(text.strip(), cache, session):
+            if isinstance(done, str):  # e.g. /goto: the input to redo
+                typed = done
             continue
         add_input(session.messages, text)
         turn()
