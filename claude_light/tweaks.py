@@ -70,10 +70,13 @@ def install(tweaks, bin_dir):
     commands = sorted({c for name in tweaks for c in TWEAKS[name][1]})
     if not commands:
         return False
+    # Embedded as a string literal: JSON is not Python source (a tweak
+    # without a value is true, not True).
     config = json.dumps(tweaks)
     for command in commands:
         write_script(bin_dir, command,
-                     f"from claude_light.shim import main\nmain({command!r}, {config})\n")
+                     "import json\nfrom claude_light.shim import main\n"
+                     f"main({command!r}, json.loads({config!r}))\n")
     return True
 
 
