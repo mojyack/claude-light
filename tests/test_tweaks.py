@@ -2,6 +2,7 @@
 import contextlib
 import io
 import os
+import subprocess
 from pathlib import Path
 import tempfile
 import unittest
@@ -139,16 +140,27 @@ class ShimTests(unittest.TestCase):
                 self.assertTrue(self.run_in("grep -r needle big/sub")[0].endswith("needle\n"))
 
     def test_under_another_claude_light(self):
-        # The outer claude-light's shims are in PATH (and in
-        # CLAUDE_LIGHT_SHIMS) too; each shim used to find the other's as
-        # the real command and exec it, forever.
+        # The outer claude-light's shims are in PATH too; each shim used to
+        # find the other's as the real command and exec it, forever.
         outer = self.root / "outer"
         tweaks.install(tweaks.parse(f"forbid-big-search={self.root}/big"), outer)
-        shims = os.pathsep.join(filter(None, [str(outer), os.environ.get("CLAUDE_LIGHT_SHIMS")]))
-        env = {"PATH": f"{outer}{os.pathsep}{os.environ['PATH']}", "CLAUDE_LIGHT_SHIMS": shims}
-        with patch.dict(os.environ, env):
+        with patch.dict(os.environ, {"PATH": f"{outer}{os.pathsep}{os.environ['PATH']}"}):
             out, is_error = self.run_in("find big/sub -name file")
         self.assertEqual((out, is_error), ("big/sub/file\n", False))
+
+    def test_environment_dropped(self):
+        # doas or sudo may keep PATH (shims first) but drop the rest of the
+        # environment; a shim used to exec itself, forever.
+        outer = self.root / "outer"
+        tweaks.install(tweaks.parse(f"forbid-big-search={self.root}/big"), outer)
+        path = os.pathsep.join([tools.SHIM_DIR, str(outer), os.environ["PATH"]])
+        for command in ("grep", "find"):
+            with self.subTest(command=command):
+                args = ["needle", "big/sub/file"] if command == "grep" else ["big/sub", "-name", "file"]
+                result = subprocess.run([command] + args, cwd=self.root, env={"PATH": path},
+                                        capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue(result.stdout.endswith(("needle\n", "big/sub/file\n")))
 
     def test_cli_installs_the_shims(self):
         argv = ["claude-light", "-T", f"forbid-big-search={self.root}/big", "--models"]

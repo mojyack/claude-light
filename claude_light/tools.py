@@ -288,10 +288,6 @@ def command_env(command):
     env = dict(os.environ, CLAUDE_LIGHT_COMMAND=command)
     env.pop("CLAUDE_LIGHT_TWEAKS", None)
     if SHIM_DIR:
-        # Added to, not replaced: when claude-light runs under another
-        # one, that one's shims are in PATH too and must be skipped.
-        outer = env.get("CLAUDE_LIGHT_SHIMS")
-        env["CLAUDE_LIGHT_SHIMS"] = SHIM_DIR + (os.pathsep + outer if outer else "")
         env["PATH"] = SHIM_DIR + os.pathsep + env.get("PATH", "")
     return env
 

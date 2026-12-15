@@ -9,17 +9,27 @@ import os
 import sys
 
 
+# In every shim (tweaks.install).
+SHIM_MARK = b"\nfrom claude_light.shim import main\n"
+
+
+def is_shim(path):
+    try:
+        with open(path, "rb") as f:
+            head = f.read(4096)
+    except OSError:
+        return False
+    return head.startswith(b"#!") and SHIM_MARK in head
+
+
 def real_command(name):
-    """The command's path in PATH, skipping shim directories: this
-    claude-light's and those of any claude-light it runs under (each
-    would find the other's shim as the real command, and loop)."""
-    shims = set(filter(None, os.environ.get("CLAUDE_LIGHT_SHIMS", "").split(os.pathsep)))
+    """The command's path in PATH, skipping shims: this claude-light's and
+    those of any claude-light it runs under (each would find the other's
+    shim as the real command, and loop). Recognized by their content, not
+    by an environment variable: doas or sudo may drop that and keep PATH."""
     for d in os.environ.get("PATH", "").split(os.pathsep):
-        d = d or "."
-        if os.path.realpath(d) in shims:
-            continue
-        path = os.path.join(d, name)
-        if os.path.isfile(path) and os.access(path, os.X_OK):
+        path = os.path.join(d or ".", name)
+        if os.path.isfile(path) and os.access(path, os.X_OK) and not is_shim(path):
             return path
     return None
 
