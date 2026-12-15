@@ -869,13 +869,15 @@ class AgyTests(unittest.TestCase):
         session = sessions.Session.new()
         session.provider, session.model = 'agy', 'gemini-4-hydrogen-low'
         session.messages.append({"role": "user", "content": "日本の首都は?"})
-        with patch.object(tools, 'WEB_SEARCH_ON', True), \
+        with patch.object(tools, 'WEB_SEARCH_ON', True), patch.object(tools, 'EDIT_TOOL_ON', True), \
                 self.transport([agy_stream([call]), grounded, agy_stream([{"text": "東京です。"}])]):
             run_turn([{"type": "text", "text": "system"}], session, AutoCacheState('Antigravity'), agy)
         decls = self.requests[0]["request"]["tools"][0]["functionDeclarations"]
         self.assertIn("google_web_search", [d["name"] for d in decls])
         self.assertTrue(next(d for d in decls if d["name"] == "google_web_search")["description"])
-        self.assertEqual([d["name"] for d in decls if "description" in d], ["google_web_search"])
+        # Every tool defined with a description is sent with it.
+        self.assertEqual([d["name"] for d in decls if "description" in d],
+                         ["replace", "write_file", "google_web_search"])
         search = self.requests[1]
         self.assertEqual(search["model"], "gemini-4-hydrogen-sonar")
         self.assertEqual(search["request"]["tools"], [{"googleSearch": {}}])

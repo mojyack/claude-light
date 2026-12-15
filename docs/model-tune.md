@@ -11,7 +11,7 @@ relying on an old result.
 |---|---|---|
 | `claude-opus-5-5-high` | off: no effect (the tool goes unused) | no data |
 | `gpt-6.1-sol-medium` (Codex) | **on** | no data |
-| `gemini-4-hydrogen-medium` (agy) | either (used, costs the same) | no data |
+| `gemini-4-hydrogen-medium` (agy) | either (used, costs a little more) | no data |
 | `auto/auto-high` (Muse) | either (used, costs the same) | no data |
 
 `forbid-big-search` is a guard against a rare accident (a search of the
@@ -79,12 +79,32 @@ configparser tests, 300 s; without it the time is like "off".)
   agy the plain tool did no better than their trained ones: Claude used it
   for 3 of 13 edits, agy for all, at the same cost.)
 - Antigravity and Muse used their tools for nearly every edit, for about
-  the same cost as editing through bash.
+  the same cost as editing through bash (Antigravity: a little more when
+  measured again, below).
 - Muse once wrote `edit report.sh <<'EOF'` for a script that has `EOF`
   lines: the here-document ended early, the edit command refused the cut
   block (changing nothing) and bash ran the rest of the text as commands.
   The tool protocol's example now uses `<<'END_EDIT'`, and the error says
   why.
+
+### Antigravity again, with tool descriptions (2026-12-15)
+
+The runs above gave agy `replace` and `write_file` without their
+descriptions (only the names and parameters went out). Measured again
+with the same tasks, two runs per task and setting:
+
+| Setting | Passed | Edits made with the tool | Output tokens | Input tokens | Round trips | Seconds |
+|---|---|---|---|---|---|---|
+| off | 8/8 | - | 4873 | 51706 | 8.0 | 33 |
+| on, no descriptions | 8/8 | 30 of 30 | 4448 | 58570 | 9.4 | 39 |
+| on, with descriptions | 8/8 | 31 of 31 | 4892 | 64381 | 9.2 | 40 |
+
+- The descriptions change nothing measurable: the model used `replace`
+  for every edit either way (never `write_file`, never
+  `expected_replacements`).
+- Against "off", the tool costs about one round trip, 7 seconds and 25%
+  more input tokens per task; output tokens are about the same. No run
+  failed and no edit went wrong in either setting.
 
 ### Telling the model to use the tool
 

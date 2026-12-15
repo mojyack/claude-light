@@ -281,12 +281,9 @@ def call_api(model, system, messages, cache):
         generation = {"thinkingConfig": {"thinkingLevel": level}} if level else {}
         inner = {"contents": contents(messages),
                  "systemInstruction": {"parts": [{"text": b["text"]} for b in system]},
-                 # Only the search tool goes with its description (the
-                 # others never have: the models know them by name).
                  "tools": [{"functionDeclarations": [
                      {"name": tool["name"], "parameters": tool["input_schema"],
-                      **({"description": tool["description"]}
-                         if tool is GEMINI_WEB_SEARCH_TOOL else {})}
+                      **({"description": tool["description"]} if "description" in tool else {})}
                      for tool in model_tools(GEMINI_EDIT_TOOLS, [GEMINI_WEB_SEARCH_TOOL])]}],
                  "generationConfig": generation}
         started = time.monotonic()
