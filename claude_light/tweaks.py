@@ -95,6 +95,7 @@ def write_script(bin_dir, name, code):
 
 
 def describe(tweaks):
-    """For the user, at startup."""
-    return ", ".join(name if value is True else f"{name} ({', '.join(value)})"
-                     for name, value in tweaks.items())
+    """For the user, at startup: in the form --tweaks takes, so that it
+    can be copied, edited and given back."""
+    return ",".join(name if value is True else f"{name}={':'.join(value)}"
+                    for name, value in tweaks.items())

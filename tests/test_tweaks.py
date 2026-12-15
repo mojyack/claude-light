@@ -52,7 +52,7 @@ class ParseTests(unittest.TestCase):
     def test_without_value(self):
         self.assertEqual(tweaks.parse("enable-edit-tool"), {"enable-edit-tool": True})
         self.assertEqual(tweaks.describe(tweaks.parse("enable-edit-tool,forbid-big-search=/")),
-                         "enable-edit-tool, forbid-big-search (/)")
+                         "enable-edit-tool,forbid-big-search=/")
 
     def test_errors(self):
         for spec, message in (("nope", "unknown tweak 'nope'"),
