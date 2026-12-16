@@ -37,25 +37,24 @@ def repair(messages):
     Every assistant tool_use must be answered by a tool_result in the
     immediately following user message; missing ones are filled in as
     "(interrupted by user)" errors. A web search the API ran
-    (server_tool_use) must have its result in the same reply: a paused
-    reply (pause_turn) may end before it, and if the reply is not
-    continued the search is dropped.
+    (server_tool_use) must have its result in a later reply of the turn,
+    usually the same one; a search called with tool_use blocks has it in
+    the reply after their tool_results, and a paused reply (pause_turn)
+    in its continuation. A search whose result never came is dropped.
     """
+    # The last message each search's result is in.
+    result_at = {b.get("tool_use_id"): k for k, m in enumerate(messages)
+                 if m["role"] == "assistant"
+                 for b in as_blocks(m["content"]) if b.get("type") == "web_search_tool_result"}
     i = 0
     while i < len(messages):
         m = messages[i]
         if m["role"] == "assistant" and isinstance(m["content"], list):
-            # The continuation of a paused reply is a message of its own,
-            # merged with it for the API (merge_roles).
-            answered, j = set(), i
-            while j < len(messages) and messages[j]["role"] == "assistant":
-                answered |= {b.get("tool_use_id") for b in as_blocks(messages[j]["content"])
-                             if b.get("type") == "web_search_tool_result"}
-                j += 1
-            if any(b.get("type") == "server_tool_use" and b.get("id") not in answered
-                   for b in m["content"]):
-                m["content"] = [b for b in m["content"] if b.get("type") != "server_tool_use"
-                                or b.get("id") in answered] \
+            def answered(b):
+                return result_at.get(b.get("id"), -1) >= i
+            if any(b.get("type") == "server_tool_use" and not answered(b) for b in m["content"]):
+                m["content"] = [b for b in m["content"]
+                                if b.get("type") != "server_tool_use" or answered(b)] \
                     or [{"type": "text", "text": "(interrupted by user)"}]
             ids = [b["id"] for b in m["content"] if b.get("type") == "tool_use"]
             if ids:

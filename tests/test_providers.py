@@ -261,6 +261,24 @@ class AgentIntegration(unittest.TestCase):
         repair(session.messages)
         self.assertEqual(json.dumps(session.messages), before)
 
+    def test_web_search_answered_after_tool_results_is_kept(self):
+        # The search runs alongside a tool call; its result comes in the
+        # reply after the tool_result.
+        use = {"type": "server_tool_use", "id": "s1", "name": "web_search", "input": {"query": "q"}}
+        call = {"type": "tool_use", "id": "t1", "name": "bash", "input": {"command": "true"}}
+        result = {"type": "web_search_tool_result", "tool_use_id": "s1", "content": []}
+        outputs = [{"content": [call, use], "stop_reason": "tool_use"},
+                   {"content": [result, {"type": "text", "text": "done"}], "stop_reason": "end_turn"}]
+        session = sessions.Session.new()
+        session.model = anthropic.DEFAULT_MODEL
+        session.messages.append({"role": "user", "content": "go"})
+        with patch.object(tools, 'WEB_SEARCH_ON', True), patch.object(anthropic, 'load_token', return_value='fake'), \
+                self.anthropic_transport(outputs), \
+                patch('claude_light.agent.run_bash', return_value=("ok", False, None)):
+            run_turn([{"type": "text", "text": anthropic.IDENTITY}], session, CacheState('1h'), anthropic)
+        self.assertEqual(session.messages[1]["content"], [call, use])
+        self.assertEqual(session.messages[3]["content"][0], result)
+
     def test_unanswered_web_searches_are_dropped(self):
         use = {"type": "server_tool_use", "id": "s1", "name": "web_search", "input": {"query": "q"}}
         messages = [{"role": "user", "content": "hi"},
