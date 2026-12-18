@@ -116,4 +116,11 @@ match the history's `seq`.
 - Tools are a text protocol (`<bash>`, `<view_image/>`, `<result>`),
   explained in the first message; Muse follows it. Muse is told its own
   tools run on its VM, not on the user's computer.
+- Muse sometimes ends a `<bash>` tag with a wrong closing tag (seen:
+  `</atem>` after a 17 KB heredoc), which left the reply as plain text and
+  ended the turn. A reply with an unclosed `<bash>` (one at the start of a
+  line that no `</bash>` closes, or that appears inside another command)
+  runs none of its tool calls and comes back as `pause_turn`; the next
+  request tells Muse to write the calls again. After `MAX_RESENDS` such
+  replies in a row the turn ends.
 - Images go inline as `items`; the meter shows Muse's `[usage]` tokens.

@@ -26,7 +26,7 @@ from . import muse_gateway
 from .base import ApiError, combined, split_effort
 from .. import tools
 from ..messages import as_blocks
-from ..terminal import Activity, META
+from ..terminal import Activity, ERROR, META, say
 
 # Muse sets the effort itself (GET /config: llm.reasoning.*.effort
 # is "high"); the suffix only records it, it cannot be changed here.
@@ -104,6 +104,14 @@ ATTR_RE = re.compile(r'(\w+)\s*=\s*"([^"]*)"')
 USAGE_RE = re.compile(r"\n*\[usage\]([^\n]*)\s*$")
 WIDGET_RE = re.compile(r"\[\[hatch_widget:[^\]]*\]\]")
 EMPTY_FENCE_RE = re.compile(r"```[\w+-]*\s*```")
+# A <bash> tag at the start of a line: one that TAG_RE does not match, or
+# one inside the command of a match, was not closed by </bash>.
+OPEN_BASH_RE = re.compile(r"^[ \t]*<bash\b[^>\n]*>", re.M)
+UNCLOSED_NOTE = """\
+[claude-light] Nothing was run: a <bash> tag in your last message is not \
+closed by </bash> (a command cannot contain a line starting with <bash>). \
+Write the tool calls again, each closed by </bash>."""
+MAX_RESENDS = 2  # unclosed replies in a row sent back before giving up
 
 _gw = None          # open gateway connection
 _node = None        # this client's node id
@@ -453,9 +461,11 @@ def render(messages, names, keep_images=True):
 
 def replay(history, names):
     out = []
-    for m in history:
+    for i, m in enumerate(history):
         if m["role"] == "assistant":
             out.append(f"<assistant>\n{assistant_text(m)}\n</assistant>")
+            if i + 1 < len(history) and history[i + 1]["role"] == "assistant" and malformed(m):
+                out.append(f"<user>\n{UNCLOSED_NOTE}\n</user>")
         else:
             out.append(f"<user>\n{render([m], names, keep_images=False)[0]}\n</user>")
     return ("The conversation so far, moved here from another side chat"
@@ -466,6 +476,27 @@ def protocol(system):
     tools_text = TOOLS.format(edit=EDIT_HELP if tools.EDIT_TOOL_ON else "",
                               web=WEB_HELP if tools.WEB_SEARCH_ON else "")
     return "\n\n".join([PROTOCOL] + [b["text"] for b in system] + [tools_text])
+
+
+def unclosed(raw):
+    """Offset of the first <bash> tag in Muse's text that is not closed
+    by </bash>, or None. Muse sometimes ends one with a wrong tag."""
+    pos = 0
+    for m in TAG_RE.finditer(raw):
+        o = OPEN_BASH_RE.search(raw, pos, m.start())
+        if o:
+            return o.start()
+        if m.group(2) is not None and OPEN_BASH_RE.search(m.group(2)):
+            return m.start()
+        pos = m.end()
+    o = OPEN_BASH_RE.search(raw, pos)
+    return o.start() if o else None
+
+
+def malformed(message):
+    """Whether `message` is a Muse reply with an unclosed <bash> tag."""
+    return any(b.get("type") == "muse_ref" and unclosed(b.get("text", "")) is not None
+               for b in as_blocks(message["content"]))
 
 
 def parse(raw, seq):
@@ -540,6 +571,8 @@ def build(system, messages):
         else:
             skip = 0
     text, images = render(tail[skip:], names)
+    if not text and k is not None and malformed(messages[k]):
+        text = UNCLOSED_NOTE  # the reply came back as pause_turn
     text = text or "(continue)"
     if sid is None:
         parts = [protocol(system)]
@@ -585,9 +618,26 @@ def call_api(model, system, messages, cache):
     if created:
         rename(sid)
     blocks = [{"type": "muse_ref", "session_id": sid, "seq": turn["seq"], "text": raw}]
-    blocks += parse(raw, turn["seq"])
     usage = {"input_tokens": context, "output_tokens": output}
     cache.record({}, started, usage)
-    return {"content": blocks,
-            "stop_reason": "tool_use" if any(b["type"] == "tool_use" for b in blocks) else "end_turn",
-            "usage": usage}
+    off = unclosed(raw)
+    if off is None:
+        blocks += parse(raw, turn["seq"])
+        stop = "tool_use" if any(b["type"] == "tool_use" for b in blocks) else "end_turn"
+        return {"content": blocks, "stop_reason": stop, "usage": usage}
+    # Run none of its tool calls; as pause_turn the reply goes back at
+    # once, and build() sends UNCLOSED_NOTE with it.
+    blocks += [b for b in parse(raw[:off], turn["seq"]) if b["type"] == "text"]
+    blocks.append({"type": "text", "text": "(an unclosed <bash> tag and the rest of the reply)"})
+    resends = 0
+    for m in reversed(messages):
+        if m["role"] != "assistant" or not malformed(m):
+            break
+        resends += 1
+    if resends < MAX_RESENDS:
+        say("[Muse left a <bash> tag unclosed; nothing was run, asking it to resend]", ERROR)
+        stop = "pause_turn"
+    else:
+        say(f"[Muse left a <bash> tag unclosed {resends + 1} times in a row; nothing was run]", ERROR)
+        stop = "end_turn"
+    return {"content": blocks, "stop_reason": stop, "usage": usage}

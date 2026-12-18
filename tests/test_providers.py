@@ -1220,6 +1220,52 @@ class MuseChatTests(unittest.TestCase):
                       self.stdout.__enter__().getvalue())
         self.assertEqual(len(session.nodes), 4)
 
+    def test_unclosed_bash_tag_is_sent_back_without_running(self):
+        marker = self.root / "ran"
+        bad = f'Writing it.\n<bash>\ntouch {marker}\n</atem>'
+        fake = FakeMuse([bad, '<bash>\nprintf ok\n</bash>', 'done', 'after'])
+        session = self.session()
+        with self.connect(fake):
+            self.turn(session)
+        self.assertFalse(marker.exists())
+        first, second, third = fake.sent
+        self.assertEqual(second["session_id"], first["session_id"])
+        self.assertEqual(self.text(second), muse_chat.UNCLOSED_NOTE)
+        self.assertEqual(self.text(third), '<result tool="bash" error="false">\nok\n</result>')
+        reply = session.messages[1]["content"]
+        self.assertEqual([b["type"] for b in reply], ["muse_ref", "text", "text"])
+        self.assertEqual(reply[1]["text"], "Writing it.")
+        self.assertIn("asking it to resend", self.stdout.__enter__().getvalue())
+        # Replayed into a new side chat, the note stays between the replies.
+        self.restart()
+        fake.history = [{"event_name": "message.user", "seq": 999, "payload": {}}]
+        with self.connect(fake):
+            self.turn(session, "more")
+        self.assertIn(f"</atem>\n</assistant>\n\n<user>\n{muse_chat.UNCLOSED_NOTE}\n</user>\n\n"
+                      "<assistant>\n<bash>", self.text(fake.sent[3]))
+
+    def test_unclosed_bash_tags_in_a_row_end_the_turn(self):
+        fake = FakeMuse(['<bash>\nls\n</bsh>'] * 3 + ['next'])
+        session = self.session()
+        with self.connect(fake):
+            self.turn(session)
+        self.assertEqual(len(fake.sent), 1 + muse_chat.MAX_RESENDS)
+        self.assertEqual(session.messages[-1]["role"], "assistant")
+        self.assertIn("unclosed 3 times in a row", self.stdout.__enter__().getvalue())
+        with self.connect(fake):
+            self.turn(session, "try again")
+        self.assertEqual(self.text(fake.sent[-1]), "try again")
+
+    def test_unclosed(self):
+        for raw, off in [("<bash>\nls\n</bash>", None),
+                         ("say `<bash>` and `</bash>`", None),
+                         ("no tags", None),
+                         ("a\n<bash>\nls\n</atem>", 2),
+                         ("<bash>\nls\n</bash>\n<bash timeout=\"5\">\nmake", 18),
+                         ("x\n<bash>\nls\n</atem>\n<bash>\npwd\n</bash>", 2),
+                         ("we use <bash> tags\n<bash>\nls", 19)]:
+            self.assertEqual(muse_chat.unclosed(raw), off, raw)
+
     def test_parse_and_clean(self):
         raw = ('Checking.\n```\n<bash background="true" timeout="x">\nmake\n</bash>\n```\n'
                '<view_image path="a b.png"></view_image> [[hatch_widget:w-1]]')
